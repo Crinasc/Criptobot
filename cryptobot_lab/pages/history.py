@@ -8,15 +8,15 @@ from cryptobot_lab.database import Database
 from cryptobot_lab.theme import (
     empty_state,
     feature_grid,
-    render_html,
+    page_title,
     section_header,
 )
 
 
 def history(database: Database) -> None:
     """Histórico de operações."""
-    st.title("Histórico")
-    st.caption("Acompanhe as operações simuladas, custos e resultados do motor de estratégias.")
+    page_title("Histórico")
+    st.caption("Acompanhe as operações simuladas, custos e resultados.")
 
     with st.container(border=True):
         filter_col, limit_col, refresh_col = st.columns([1.8, 1, 0.8], vertical_alignment="bottom")
@@ -28,7 +28,7 @@ def history(database: Database) -> None:
         with limit_col:
             limit = st.number_input("Limite", min_value=10, max_value=500, value=50, step=10)
         with refresh_col:
-            if st.button("Atualizar", width="stretch"):
+            if st.button("Atualizar", use_container_width=True):
                 st.rerun()
 
     strategy_id = None if strategy_filter == "Todas" else strategy_filter

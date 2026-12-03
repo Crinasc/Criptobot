@@ -19,6 +19,11 @@ class Settings:
     binance_testnet_api_secret: str = ""
     binance_testnet_connected: bool = False
     binance_testnet_last_checked_at: str = ""
+    # "simulated": opera só na carteira local. "demo": envia ordens reais
+    # (MARKET) para a conta Binance Demo configurada.
+    execution_mode: str = "simulated"
+    # Bot mestre ligado/desligado
+    bot_enabled: bool = False
 
     def validate(self) -> None:
         if not isinstance(self.binance_api_key, str) or not isinstance(self.binance_api_secret, str):
@@ -48,6 +53,8 @@ class Settings:
             raise ValueError("Testnet API Secret deve ter pelo menos 20 caracteres.")
         if not testnet_key and self.binance_testnet_connected:
             raise ValueError("Não é possível marcar Testnet como conectado sem chaves configuradas.")
+        if self.execution_mode not in ("simulated", "demo"):
+            raise ValueError("Modo de execução inválido.")
 
 
 @dataclass(frozen=True)
@@ -177,7 +184,9 @@ class Database:
                     binance_testnet_api_key TEXT NOT NULL DEFAULT '',
                     binance_testnet_api_secret TEXT NOT NULL DEFAULT '',
                     binance_testnet_connected INTEGER NOT NULL DEFAULT 0,
-                    binance_testnet_last_checked_at TEXT NOT NULL DEFAULT ''
+                    binance_testnet_last_checked_at TEXT NOT NULL DEFAULT '',
+                    execution_mode TEXT NOT NULL DEFAULT 'simulated',
+                    bot_enabled INTEGER NOT NULL DEFAULT 0
                 )
             """)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(settings)").fetchall()}
@@ -192,6 +201,8 @@ class Database:
                 "binance_testnet_api_secret": "TEXT NOT NULL DEFAULT ''",
                 "binance_testnet_connected": "INTEGER NOT NULL DEFAULT 0",
                 "binance_testnet_last_checked_at": "TEXT NOT NULL DEFAULT ''",
+                "execution_mode": "TEXT NOT NULL DEFAULT 'simulated'",
+                "bot_enabled": "INTEGER NOT NULL DEFAULT 0",
             }
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
@@ -301,6 +312,7 @@ class Database:
                 "atr_multiplier_stop": 2.0,
                 "atr_multiplier_trailing": 2.0,
                 "risk_per_trade_pct": 2.0,
+                "max_position_pct": 20.0,
                 "pullback_threshold_pct": 0.5,
                 "confirmation_candles": 2,
             })
@@ -338,6 +350,8 @@ class Database:
             binance_testnet_api_secret=row["binance_testnet_api_secret"] if "binance_testnet_api_secret" in keys else "",
             binance_testnet_connected=bool(row["binance_testnet_connected"]) if "binance_testnet_connected" in keys else False,
             binance_testnet_last_checked_at=row["binance_testnet_last_checked_at"] if "binance_testnet_last_checked_at" in keys else "",
+            execution_mode=row["execution_mode"] if "execution_mode" in keys else "simulated",
+            bot_enabled=bool(row["bot_enabled"]) if "bot_enabled" in keys else False,
         )
         settings.validate()
         return settings
@@ -359,8 +373,10 @@ class Database:
                        binance_testnet_api_key = ?,
                        binance_testnet_api_secret = ?,
                        binance_testnet_connected = ?,
-                       binance_testnet_last_checked_at = ?
-                   WHERE id = 1""",
+                        binance_testnet_last_checked_at = ?,
+                        execution_mode = ?,
+                        bot_enabled = ?
+                    WHERE id = 1""",
                 (
                     clean_key,
                     clean_secret,
@@ -371,10 +387,35 @@ class Database:
                     clean_testnet_secret,
                     1 if settings.binance_testnet_connected else 0,
                     settings.binance_testnet_last_checked_at.strip(),
+                    settings.execution_mode,
+                    1 if settings.bot_enabled else 0,
                 ),
             )
             status_text = "conectada" if settings.binance_connected else "desconectada"
             self._event(connection, "Configurações", f"Chaves da Binance Demo atualizadas ({status_text}).")
+
+    def set_execution_mode(self, mode: str) -> None:
+        """Define como o motor executa as operações: simulado ou Demo real."""
+        if mode not in ("simulated", "demo"):
+            raise ValueError("Modo de execução inválido.")
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE settings SET execution_mode = ? WHERE id = 1",
+                (mode,),
+            )
+            label = "Binance Demo (ordens reais)" if mode == "demo" else "carteira simulada local"
+            self._event(connection, "Configurações", f"Modo de execução alterado para {label}.")
+
+    def set_bot_enabled(self, enabled: bool) -> None:
+        """Liga/desliga o robô mestre."""
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE settings SET bot_enabled = ? WHERE id = 1",
+                (1 if enabled else 0,),
+            )
+            self._event(
+                connection, "Configurações", f"Robô {'ativado' if enabled else 'desativado'}."
+            )
 
     # ==================== CARTEIRA SIMULADA ====================
     def load_wallet(self) -> SimulatedWallet:
@@ -533,6 +574,23 @@ class Database:
             realized_pnl=row["realized_pnl"],
             fees_paid=row["fees_paid"],
         )
+
+    def close_all_open_positions(self) -> int:
+        """Encerra localmente todas as posições abertas (sem enviar ordens)."""
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connection() as connection:
+            cursor = connection.execute(
+                "UPDATE positions SET status = 'closed', quantity = 0.0, closed_at = ? "
+                "WHERE status = 'open'",
+                (now,),
+            )
+            if cursor.rowcount:
+                self._event(
+                    connection,
+                    "Posição",
+                    f"{cursor.rowcount} posição(ões) encerrada(s) localmente para troca de modo.",
+                )
+            return cursor.rowcount
 
     def get_position(self, position_id: int) -> Position | None:
         with self.connection() as connection:

@@ -1,0 +1,137 @@
+"""Testes do motor de background: ativação/desativação em tempo real."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from cryptobot_lab.background_engine import BackgroundEngine
+from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.indicators import Candle
+
+
+class FakeMarketClient:
+    """Cliente de mercado falso, sem rede."""
+
+    def __init__(self, base_price: float = 50000.0):
+        self.base_price = base_price
+        # 160 candles de 5m em tendência de baixa (evita entrada nos testes).
+        self.klines = []
+        for i in range(160):
+            close = base_price - i * 5
+            self.klines.append([
+                1_700_000_000_000 + i * 300_000,
+                close + 2,
+                close + 3,
+                close - 3,
+                close,
+                100.0,
+            ])
+
+    def get_symbol_ticker(self, symbol: str):
+        return {"price": str(self.base_price)}
+
+    def get_klines(self, symbol: str, interval: str, limit: int):
+        return self.klines[-limit:]
+
+
+def _build_engine(database: Database) -> BackgroundEngine:
+    market = FakeMarketClient()
+
+    def fake_init(self):
+        self.market_client = market
+
+    with patch.object(BackgroundEngine, "_init_market_client", fake_init):
+        return BackgroundEngine(database, Settings(), poll_interval_seconds=3600)
+
+
+class BackgroundEngineSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.db = Database(Path(self.temporary.name) / "test.sqlite3")
+        self.db.initialize()
+        self.engine = _build_engine(self.db)
+
+    def tearDown(self):
+        self.engine.stop()
+
+    def test_disabled_strategy_is_not_loaded(self):
+        self.assertNotIn("ema_trend", self.engine.strategies)
+
+    def test_enabling_strategy_starts_operating_immediately(self):
+        self.db.toggle_strategy("ema_trend", True)
+        self.engine.reload_strategies()
+
+        self.assertIn("ema_trend", self.engine.strategies)
+        strategy = self.engine.strategies["ema_trend"]
+        self.assertTrue(strategy.entries_enabled)
+        # Warm-up histórico deixou os indicadores prontos para operar já.
+        self.assertTrue(strategy.indicators.is_ready())
+
+    def test_disabling_without_position_removes_strategy(self):
+        self.db.toggle_strategy("ema_trend", True)
+        self.engine.reload_strategies()
+        self.assertIn("ema_trend", self.engine.strategies)
+
+        self.db.toggle_strategy("ema_trend", False)
+        self.engine.reload_strategies()
+
+        self.assertNotIn("ema_trend", self.engine.strategies)
+
+    def test_disabling_with_open_position_keeps_managing_it(self):
+        self.db.toggle_strategy("ema_trend", True)
+        self.engine.reload_strategies()
+
+        self.engine.engine.execute_buy(
+            "ema_trend", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.engine.strategies["ema_trend"].load_state()
+
+        self.db.toggle_strategy("ema_trend", False)
+        self.engine.reload_strategies()
+
+        # Continua no motor, mas sem novas entradas.
+        self.assertIn("ema_trend", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["ema_trend"].entries_enabled)
+        self.assertIsNotNone(self.db.get_open_position("ema_trend"))
+
+        # Um candle que atinge o stop deve fechar a posição mesmo desativada.
+        last_ts = self.engine._strategy_last_ts["ema_trend"]
+        self.engine._process_candle(
+            Candle(
+                timestamp=last_ts + 300_000,
+                open=48000,
+                high=48100,
+                low=47000,
+                close=47500,
+                volume=100,
+            )
+        )
+
+        self.assertIsNone(self.db.get_open_position("ema_trend"))
+
+        # Sem posição, a próxima reconciliação remove a estratégia do motor.
+        self.engine.reload_strategies()
+        self.assertNotIn("ema_trend", self.engine.strategies)
+
+    def test_disabled_strategy_does_not_open_new_entries(self):
+        self.db.toggle_strategy("ema_trend", True)
+        self.engine.reload_strategies()
+        strategy = self.engine.strategies["ema_trend"]
+
+        strategy.entries_enabled = False
+        signal = strategy._check_entry_conditions(
+            Candle(1, 100, 101, 99, 100, 10),
+            ema_fast=100.0,
+            ema_slow=90.0,
+            atr=1.0,
+            close=100.0,
+        )
+
+        self.assertEqual(signal.type.value, "none")
+        self.assertIn("desativada", signal.reason.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

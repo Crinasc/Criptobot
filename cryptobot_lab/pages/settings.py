@@ -7,7 +7,7 @@ import streamlit as st
 
 from cryptobot_lab.binance_client import BinanceClient
 from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.theme import kv_card, render_html, section_header
+from cryptobot_lab.theme import kv_card, page_title, section_header, theme_options_block
 
 
 def _environment_url(environment: str) -> tuple[str, str]:
@@ -24,7 +24,7 @@ def _environment_url(environment: str) -> tuple[str, str]:
 
 def _help_card(environment: str) -> None:
     environment_label, url = _environment_url(environment)
-    render_html(
+    st.markdown(
         f"""
         <div class="bn-card">
             <div class="bn-card-head">
@@ -55,13 +55,15 @@ def _help_card(environment: str) -> None:
                 e nunca compartilhe suas credenciais.
             </div>
         </div>
-        """
+        """,
+        unsafe_allow_html=True,
     )
 
 
-def settings(database: Database, settings_obj: Settings, logger: logging.Logger) -> None:
+def settings(database: Database, settings_obj: Settings, logger: logging.Logger, theme: str = "light") -> None:
     """Configurações de API."""
-    st.title("Configurações")
+    page_title("Configurações")
+    theme_options_block(theme=theme, page="configuracoes")
     st.caption(
         "Gerenciamento de API — Binance Demo (demo.binance.com) e Testnet "
         "(testnet.binance.vision), sem dinheiro real."
@@ -119,9 +121,52 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger)
                 binance_testnet_api_secret=settings_obj.binance_testnet_api_secret,
                 binance_testnet_connected=settings_obj.binance_testnet_connected,
                 binance_testnet_last_checked_at=settings_obj.binance_testnet_last_checked_at,
+                execution_mode=settings_obj.execution_mode,
             )
         )
         st.rerun()
+
+    st.divider()
+    section_header(
+        "Modo de execução",
+        "Defina se o motor apenas simula localmente ou envia ordens reais na Demo",
+    )
+    mode_options = {
+        "simulated": "Simulado (carteira local)",
+        "demo": "Binance Demo (ordens reais)",
+    }
+    selected_mode = st.radio(
+        "Modo",
+        options=list(mode_options.keys()),
+        format_func=lambda mode: mode_options[mode],
+        horizontal=True,
+        index=0 if settings_obj.execution_mode == "simulated" else 1,
+        key="execution_mode_radio",
+    )
+    if selected_mode != settings_obj.execution_mode:
+        database.set_execution_mode(selected_mode)
+        st.session_state.pop("dashboard_data", None)
+        label = mode_options[selected_mode]
+        st.session_state["settings_flash"] = (
+            "warning",
+            f"Modo de execução alterado para: {label}.",
+        )
+        st.rerun()
+
+    if selected_mode == "demo":
+        if not connected:
+            st.error(
+                "Conecte as chaves da Binance Demo antes de ativar as ordens reais."
+            )
+        st.warning(
+            "No modo Demo o robô envia ordens MARKET reais para a sua conta Demo "
+            "(saldo de teste, sem dinheiro real). As operações passam a aparecer no site da Binance Demo."
+        )
+    else:
+        st.info(
+            "No modo simulado as operações ficam apenas na carteira local do app e "
+            "não são enviadas para a Binance Demo."
+        )
 
     if selected_environment == "demo":
         current_key = settings_obj.binance_api_key
@@ -150,7 +195,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger)
                 placeholder="Cole sua API Secret aqui",
             )
 
-            submitted = st.form_submit_button("Salvar e testar", type="primary", width="stretch")
+            submitted = st.form_submit_button("Salvar e testar", type="primary", use_container_width=True)
 
     with help_col:
         _help_card(selected_environment)
@@ -202,6 +247,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger)
                         binance_testnet_api_secret=settings_obj.binance_testnet_api_secret,
                         binance_testnet_connected=settings_obj.binance_testnet_connected,
                         binance_testnet_last_checked_at=settings_obj.binance_testnet_last_checked_at,
+                        execution_mode=settings_obj.execution_mode,
                     )
                 else:
                     final_settings = Settings(
@@ -214,6 +260,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger)
                         binance_api_secret=settings_obj.binance_api_secret,
                         binance_connected=settings_obj.binance_connected,
                         binance_last_checked_at=settings_obj.binance_last_checked_at,
+                        execution_mode=settings_obj.execution_mode,
                     )
 
                 database.save_settings(final_settings)
@@ -245,6 +292,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger)
                     binance_testnet_api_secret=settings_obj.binance_testnet_api_secret,
                     binance_testnet_connected=settings_obj.binance_testnet_connected,
                     binance_testnet_last_checked_at=settings_obj.binance_testnet_last_checked_at,
+                    execution_mode=settings_obj.execution_mode,
                 )
             else:
                 final_settings = Settings(
@@ -257,6 +305,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger)
                     binance_api_secret=settings_obj.binance_api_secret,
                     binance_connected=settings_obj.binance_connected,
                     binance_last_checked_at=settings_obj.binance_last_checked_at,
+                    execution_mode=settings_obj.execution_mode,
                 )
 
             database.save_settings(final_settings)

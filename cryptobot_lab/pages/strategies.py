@@ -1,4 +1,4 @@
-"""Página Estratégias - Gerenciamento de estratégias de trading."""
+"""Página Estratégia - Gerenciamento de estratégias de trading."""
 
 import json
 from html import escape
@@ -6,11 +6,14 @@ from html import escape
 import streamlit as st
 
 from cryptobot_lab.database import Database
+from cryptobot_lab.engine_manager import ensure_engine_running
 from cryptobot_lab.theme import (
     empty_state,
     feature_grid,
+    page_title,
     render_html,
     section_header,
+    strategy_card,
 )
 
 
@@ -18,10 +21,22 @@ def _pretty_parameter(key: str) -> str:
     return key.replace("_", " ").strip().capitalize()
 
 
+def _toggle_and_sync(database: Database, strategy_id: str, enabled: bool) -> None:
+    """Ativa/desativa a estratégia e aplica a mudança no motor na hora."""
+    database.toggle_strategy(strategy_id, enabled)
+    ensure_engine_running(database)
+
+
 def strategies(database: Database) -> None:
     """Gerenciamento de estratégias."""
-    st.title("Estratégias")
-    st.caption("Configure e ligue o motor de trading simulado, sem enviar ordens reais.")
+    page_title("Estratégia")
+    if database.load_settings().execution_mode == "demo":
+        st.caption(
+            "Modo Demo ativo: o motor envia ordens MARKET reais para a sua conta "
+            "Binance Demo (saldo de teste, sem dinheiro real)."
+        )
+    else:
+        st.caption("Modo simulado: as operações ficam apenas na carteira local do app.")
 
     strategies_list = database.load_strategies()
 
@@ -29,87 +44,67 @@ def strategies(database: Database) -> None:
         empty_state(
             "🧩",
             "Nenhuma estratégia configurada",
-            "Quando uma estratégia existir, ela aparecerá aqui com status, par, timeframe e parâmetros.",
+            "Crie sua primeira estratégia definindo par, timeframe e parâmetros de entrada/saída.",
             "Em construção",
         )
-        section_header("O que vem por aí", "Recursos do motor de estratégias")
+        section_header("Recursos do motor de estratégias", "O que você poderá configurar")
         feature_grid(
             [
                 {
                     "icon": "📈",
                     "title": "Sinais e indicadores",
-                    "description": "Médias móveis, RSI e outros indicadores para gerar sinais.",
+                    "description": "Médias móveis, RSI, MACD e outros indicadores para gerar sinais de compra/venda.",
                 },
                 {
                     "icon": "🧪",
-                    "title": "Backtest",
-                    "description": "Teste a estratégia com dados históricos antes de simular operações.",
+                    "title": "Backtest integrado",
+                    "description": "Teste a estratégia com dados históricos antes de simular operações reais.",
                 },
                 {
                     "icon": "🛡️",
                     "title": "Gestão de risco",
-                    "description": "Stop loss, take profit e tamanho de posição por operação.",
+                    "description": "Stop loss, take profit, trailing stop e tamanho de posição por operação.",
                 },
                 {
                     "icon": "🤖",
                     "title": "Execução simulada",
-                    "description": "Acompanhe entradas e saídas no ambiente Demo, sem dinheiro real.",
+                    "description": "Acompanhe entradas e saídas no ambiente Demo/Testnet, sem dinheiro real.",
                 },
             ]
         )
         return
 
-    section_header("Estratégias configuradas", "Ligue ou desligue o motor por estratégia")
-
+    # Render each strategy as a card
     for strategy in strategies_list:
+        try:
+            parameters = json.loads(strategy.parameters)
+        except (TypeError, ValueError):
+            parameters = {}
+
         with st.container(border=True):
-            head_col, symbol_col, timeframe_col = st.columns([2.6, 1, 1], vertical_alignment="center")
+            head_col, toggle_col = st.columns([4, 1], vertical_alignment="center")
             with head_col:
-                status_class = "is-on" if strategy.enabled else ""
-                status_label = "Ativa" if strategy.enabled else "Inativa"
-                render_html(
-                    f"""
-                    <div class="bn-strategy-head">
-                        <div>
-                            <div class="bn-strategy-name">{escape(strategy.name)}</div>
-                            <div class="bn-card-sub">ID: {escape(strategy.id)}</div>
-                        </div>
-                        <span class="bn-status-pill {status_class}">● {status_label}</span>
-                    </div>
-                    """
+                st.markdown(f"**{strategy.name}**  ·  `{strategy.symbol}`  ·  {strategy.timeframe}")
+            with toggle_col:
+                enabled = st.toggle(
+                    "Ativa" if strategy.enabled else "Inativa",
+                    value=strategy.enabled,
+                    key=f"strategy_toggle_{strategy.id}",
                 )
-            symbol_col.caption("Par")
-            symbol_col.markdown(f"**{escape(strategy.symbol)}**")
-            timeframe_col.caption("Timeframe")
-            timeframe_col.markdown(f"**{escape(strategy.timeframe)}**")
-
-            control_col, meta_col = st.columns([1, 2], vertical_alignment="center")
-            enabled = control_col.toggle(
-                "Ativada",
-                value=strategy.enabled,
-                key=f"toggle_{strategy.id}",
-                help="Liga/desliga a estratégia no motor de trading.",
-            )
-            meta_col.caption(f"Criada em {strategy.created_at}")
-
             if enabled != strategy.enabled:
-                database.toggle_strategy(strategy.id, enabled)
-                st.success(f"Estratégia {'ativada' if enabled else 'desativada'}!")
+                _toggle_and_sync(database, strategy.id, enabled)
                 st.rerun()
+            strategy_card(
+                name=strategy.name,
+                strategy_id=strategy.id,
+                symbol=strategy.symbol,
+                timeframe=strategy.timeframe,
+                enabled=enabled,
+                parameters=parameters,
+                on_toggle=lambda sid, val: _toggle_and_sync(database, sid, val),
+            )
 
-            with st.expander("Parâmetros da estratégia"):
-                try:
-                    parameters = json.loads(strategy.parameters)
-                except (TypeError, ValueError):
-                    st.write("Não foi possível carregar os parâmetros.")
-                else:
-                    rows = "".join(
-                        f"""
-                        <div class="bn-kv">
-                            <span class="bn-kv-label">{escape(_pretty_parameter(key))}</span>
-                            <span class="bn-kv-value">{escape(str(value))}</span>
-                        </div>
-                        """
-                        for key, value in parameters.items()
-                    )
-                    render_html(f'<div class="bn-kv-list">{rows}</div>')
+    # Add new strategy button
+    st.divider()
+    if st.button("➕ Nova estratégia", type="primary", use_container_width=True):
+        st.info("Funcionalidade em desenvolvimento. Use o banco de dados diretamente por enquanto.")

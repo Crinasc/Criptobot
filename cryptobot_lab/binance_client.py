@@ -244,3 +244,130 @@ class BinanceClient:
             }
         except Exception as exc:
             return self._error_result(exc, "consultar profundidade")
+
+    # ==================== CONTA E ORDENS (EXECUÇÃO REAL NA DEMO) ====================
+    def get_balances(self, assets: tuple[str, ...] = ("USDT", "BTC")) -> dict[str, Any]:
+        """Consulta saldos livres/bloqueados das moedas informadas."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+
+        try:
+            account = self._signed_request(self.client.get_account)
+            raw = {item["asset"]: item for item in account.get("balances", [])}
+            balances: dict[str, dict[str, float]] = {}
+            for asset in assets:
+                entry = raw.get(asset, {})
+                free = float(entry.get("free", 0.0))
+                locked = float(entry.get("locked", 0.0))
+                balances[asset] = {
+                    "free": free,
+                    "locked": locked,
+                    "total": free + locked,
+                }
+            return {"success": True, "data": balances}
+        except Exception as exc:
+            return self._error_result(exc, "consultar saldos")
+
+    def get_symbol_filters(self, symbol: str = "BTCUSDT") -> dict[str, Any]:
+        """Retorna step size, quantidade mínima e notional mínimo do par."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+
+        try:
+            info = self.client.get_symbol_info(symbol)
+            if not info:
+                return {"success": False, "message": f"Par {symbol} não encontrado."}
+
+            filters = {item["filterType"]: item for item in info.get("filters", [])}
+            lot = filters.get("LOT_SIZE", {})
+            notional = filters.get("NOTIONAL", filters.get("MIN_NOTIONAL", {}))
+            return {
+                "success": True,
+                "data": {
+                    "symbol": symbol,
+                    "status": info.get("status", ""),
+                    "base_asset": info.get("baseAsset", ""),
+                    "quote_asset": info.get("quoteAsset", ""),
+                    "step_size": float(lot.get("stepSize", "0.00000001") or 0),
+                    "min_qty": float(lot.get("minQty", "0") or 0),
+                    "min_notional": float(notional.get("minNotional", "0") or 0),
+                },
+            }
+        except Exception as exc:
+            return self._error_result(exc, "consultar regras do par")
+
+    def place_market_buy(self, symbol: str, quote_amount: float) -> dict[str, Any]:
+        """Envia uma ordem MARKET de compra gastando `quote_amount` (ex.: USDT)."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+        if quote_amount <= 0:
+            return {"success": False, "message": "Valor da ordem deve ser positivo."}
+
+        try:
+            order = self._signed_request(
+                self.client.create_order,
+                symbol=symbol,
+                side="BUY",
+                type="MARKET",
+                quoteOrderQty=f"{quote_amount:.8f}",
+            )
+            return {"success": True, "order": order}
+        except Exception as exc:
+            return self._error_result(exc, "enviar ordem de compra")
+
+    def place_market_sell(self, symbol: str, quantity: float) -> dict[str, Any]:
+        """Envia uma ordem MARKET de venda da quantidade informada do ativo base."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+        if quantity <= 0:
+            return {"success": False, "message": "Quantidade da ordem deve ser positiva."}
+
+        try:
+            order = self._signed_request(
+                self.client.create_order,
+                symbol=symbol,
+                side="SELL",
+                type="MARKET",
+                quantity=f"{quantity:.8f}",
+            )
+            return {"success": True, "order": order}
+        except Exception as exc:
+            return self._error_result(exc, "enviar ordem de venda")
+
+    @staticmethod
+    def parse_order_fill(order: dict[str, Any], base_asset: str, quote_asset: str) -> dict[str, Any]:
+        """Normaliza a resposta de uma ordem executada (quantidade, preço e taxas)."""
+        executed_qty = float(order.get("executedQty", 0) or 0)
+        quote_qty = float(order.get("cummulativeQuoteQty", 0) or 0)
+        avg_price = quote_qty / executed_qty if executed_qty > 0 else 0.0
+
+        base_commission = 0.0
+        quote_commission = 0.0
+        other_commission = 0.0
+        for fill in order.get("fills", []) or []:
+            commission = float(fill.get("commission", 0) or 0)
+            asset = fill.get("commissionAsset", "")
+            if asset == base_asset:
+                base_commission += commission
+            elif asset == quote_asset:
+                quote_commission += commission
+            else:
+                other_commission += commission
+
+        # Taxa total convertida para o ativo de cotação (USDT).
+        fee_quote = quote_commission + base_commission * avg_price
+
+        return {
+            "order_id": order.get("orderId"),
+            "client_order_id": order.get("clientOrderId", ""),
+            "status": order.get("status", ""),
+            "transact_time": order.get("transactTime"),
+            "executed_qty": executed_qty,
+            "quote_qty": quote_qty,
+            "avg_price": avg_price,
+            "base_commission": base_commission,
+            "quote_commission": quote_commission,
+            "other_commission": other_commission,
+            "fee_quote": fee_quote,
+            "net_base_qty": max(0.0, executed_qty - base_commission),
+        }

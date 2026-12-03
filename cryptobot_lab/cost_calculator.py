@@ -241,3 +241,29 @@ class CostCalculator:
             "commission_used": commission,
             "spread_pct": self.book_ticker.spread_pct,
         }
+
+
+def default_simulated_calculator() -> CostCalculator:
+    """Taxa taker de 0,10% sem spread nem slippage, para o modo simulado."""
+    commission = CommissionInfo(
+        symbol="BTCUSDT",
+        maker_commission=0.001,
+        taker_commission=0.001,
+        buyer_commission=0.001,
+        seller_commission=0.001,
+        discount_enabled_account=False,
+        discount_enabled_symbol=False,
+        discount_asset="",
+        discount_rate=0.0,
+    )
+    book = BookTickerInfo(
+        symbol="BTCUSDT",
+        bid_price=1.0,
+        bid_qty=1.0,
+        ask_price=1.0,
+        ask_qty=1.0,
+        spread=0.0,
+        spread_pct=0.0,
+        mid_price=1.0,
+    )
+    return CostCalculator(commission, book, None)

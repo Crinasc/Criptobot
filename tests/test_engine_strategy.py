@@ -242,15 +242,20 @@ class StrategyTests(unittest.TestCase):
     def _load_initial_candles(self):
         """Carrega candles iniciais para construir EMAs - tendência de alta."""
         base_price = 50000
-        for i in range(60):
-            # Tendência de alta suave
-            close = base_price + i * 10
-            candle = Candle(
-                timestamp=1000000 + i * 300,
-                open=close - 5, high=close + 10, low=close - 10, close=close, volume=100
-            )
-            self.strategy.on_candle_closed(candle)
-        
+        # O warm-up serve só para os indicadores; não deve abrir posição.
+        self.strategy.entries_enabled = False
+        try:
+            for i in range(60):
+                # Tendência de alta suave
+                close = base_price + i * 10
+                candle = Candle(
+                    timestamp=1000000 + i * 300,
+                    open=close - 5, high=close + 10, low=close - 10, close=close, volume=100
+                )
+                self.strategy.on_candle_closed(candle)
+        finally:
+            self.strategy.entries_enabled = True
+
         # Verifica que indicadores estão prontos
         self.assertTrue(self.strategy.indicators.is_ready())
     
@@ -324,6 +329,24 @@ class StrategyTests(unittest.TestCase):
         # O importante é que não crashe
         self.assertIn(signal.type, [SignalType.NONE, SignalType.BUY])
     
+    def test_position_size_is_capped_by_max_pct(self):
+        # Sem o teto, risco de 2% com stop de 1% compraria 20x o patrimônio.
+        self.strategy.max_position_pct = 10.0
+        ema_fast = 10000.0
+        close = 10001.0  # precisa fechar acima da EMA 20
+
+        signal = self.strategy._check_entry_conditions(
+            Candle(1, close, close + 1, close - 1, close, 10),
+            ema_fast=ema_fast,
+            ema_slow=ema_fast * 0.9,
+            atr=50.0,
+            close=close,
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        # 10% de 100.000 = 10.000 USDT de exposição -> ~1 unidade.
+        self.assertAlmostEqual(signal.quantity, 1.0, places=3)
+
     def test_position_management_stop_loss(self):
         # Força criação de posição
         self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
