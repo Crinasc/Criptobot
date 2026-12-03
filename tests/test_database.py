@@ -1,0 +1,113 @@
+import logging
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.logging_setup import configure_logging
+
+
+class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / "data" / "test.sqlite3"
+        self.database = Database(self.path)
+        self.database.initialize()
+
+    def test_initialization_is_idempotent(self):
+        self.database.initialize()
+        self.assertEqual(self.database.load_settings(), Settings())
+
+    def test_migrates_legacy_database_schema(self):
+        legacy_path = Path(self.temporary.name) / "legacy.sqlite3"
+        conn = sqlite3.connect(legacy_path)
+        try:
+            with conn:
+                conn.execute("""
+                    CREATE TABLE settings (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        workspace_name TEXT NOT NULL,
+                        display_currency TEXT NOT NULL,
+                        history_limit INTEGER NOT NULL,
+                        binance_api_key TEXT NOT NULL DEFAULT '',
+                        binance_api_secret TEXT NOT NULL DEFAULT ''
+                    )
+                """)
+                conn.execute(
+                    "INSERT INTO settings VALUES (1, 'Lab', 'BRL', 100, 'key_12345678901234567890', 'sec_12345678901234567890')"
+                )
+        finally:
+            conn.close()
+
+        migrated = Database(legacy_path)
+        migrated.initialize()
+        loaded = migrated.load_settings()
+        # Migration preserves existing keys, only sets environment to demo
+        self.assertEqual(loaded.binance_api_key, "key_12345678901234567890")
+        self.assertEqual(loaded.binance_api_secret, "sec_12345678901234567890")
+        self.assertFalse(loaded.binance_connected)
+        self.assertEqual(loaded.binance_last_checked_at, "")
+        self.assertEqual(loaded.binance_environment, "demo")
+        self.assertEqual(loaded.binance_testnet_api_key, "")
+        self.assertEqual(loaded.binance_testnet_api_secret, "")
+        self.assertFalse(loaded.binance_testnet_connected)
+        self.assertEqual(loaded.binance_testnet_last_checked_at, "")
+
+    def test_binance_settings_and_connection_status_persist(self):
+        api_key = "test_key_1234567890123456789012345678"
+        api_secret = "test_secret_1234567890123456789012345678"
+        settings = Settings(binance_api_key=api_key, binance_api_secret=api_secret, binance_connected=True, binance_last_checked_at="02/12/2026 14:20:00")
+        self.database.save_settings(settings)
+
+        reopened = Database(self.path)
+        reopened.initialize()
+        loaded = reopened.load_settings()
+
+        self.assertEqual(loaded.binance_api_key, api_key)
+        self.assertEqual(loaded.binance_api_secret, api_secret)
+        self.assertTrue(loaded.binance_connected)
+        self.assertEqual(loaded.binance_last_checked_at, "02/12/2026 14:20:00")
+
+    def test_invalid_settings_do_not_change_database(self):
+        invalid_cases = (
+            Settings(binance_api_key="short", binance_api_secret="short"),
+            Settings(binance_api_key="a" * 25, binance_api_secret=""),
+            Settings(binance_api_key="", binance_api_secret="b" * 25),
+            Settings(binance_api_key="", binance_api_secret="", binance_connected=True),
+            Settings(binance_environment="invalid"),
+            Settings(binance_testnet_api_key="short", binance_testnet_api_secret="short"),
+            Settings(binance_testnet_api_key="a" * 25, binance_testnet_api_secret=""),
+            Settings(binance_testnet_api_key="", binance_testnet_api_secret="b" * 25),
+            Settings(binance_testnet_api_key="", binance_testnet_api_secret="", binance_testnet_connected=True),
+        )
+        for settings in invalid_cases:
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.database.save_settings(settings)
+        self.assertEqual(self.database.load_settings(), Settings())
+
+    def test_empty_api_keys_are_allowed(self):
+        self.database.save_settings(Settings(binance_api_key="a" * 25, binance_api_secret="b" * 25, binance_connected=True, binance_last_checked_at="02/12/2026 14:20:00"))
+        self.database.save_settings(Settings())
+        self.assertEqual(self.database.load_settings(), Settings())
+
+
+class LoggingTests(unittest.TestCase):
+    def test_reconfiguration_does_not_duplicate_handlers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logger = configure_logging(Path(directory))
+            try:
+                configure_logging(Path(directory))
+                self.assertEqual(len(logger.handlers), 1)
+                logger.info("Evento de teste")
+                contents = (Path(directory) / "cryptobot.log").read_text(encoding="utf-8")
+                self.assertEqual(contents.count("Evento de teste"), 1)
+            finally:
+                for handler in logger.handlers[:]:
+                    logger.removeHandler(handler)
+                    handler.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

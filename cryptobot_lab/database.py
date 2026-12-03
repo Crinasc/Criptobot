@@ -1,0 +1,759 @@
+"""Persistência SQLite local para configurações da integração Binance Spot Demo."""
+
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+
+@dataclass(frozen=True)
+class Settings:
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
+    binance_connected: bool = False
+    binance_last_checked_at: str = ""
+    binance_environment: str = "demo"
+    binance_testnet_api_key: str = ""
+    binance_testnet_api_secret: str = ""
+    binance_testnet_connected: bool = False
+    binance_testnet_last_checked_at: str = ""
+
+    def validate(self) -> None:
+        if not isinstance(self.binance_api_key, str) or not isinstance(self.binance_api_secret, str):
+            raise ValueError("As chaves da Binance devem ser texto válido.")
+        if not isinstance(self.binance_connected, bool):
+            raise ValueError("Status de conexão inválido.")
+        if self.binance_environment not in ("demo", "testnet"):
+            raise ValueError("Ambiente da Binance inválido.")
+        api_key = self.binance_api_key.strip()
+        api_secret = self.binance_api_secret.strip()
+        if bool(api_key) != bool(api_secret):
+            raise ValueError("Preencha API Key e API Secret juntos, ou deixe ambos vazios.")
+        if api_key and len(api_key) < 20:
+            raise ValueError("API Key deve ter pelo menos 20 caracteres.")
+        if api_secret and len(api_secret) < 20:
+            raise ValueError("API Secret deve ter pelo menos 20 caracteres.")
+        if not api_key and self.binance_connected:
+            raise ValueError("Não é possível marcar como conectado sem chaves configuradas.")
+        
+        testnet_key = self.binance_testnet_api_key.strip()
+        testnet_secret = self.binance_testnet_api_secret.strip()
+        if bool(testnet_key) != bool(testnet_secret):
+            raise ValueError("Preencha Testnet API Key e Testnet API Secret juntos, ou deixe ambos vazios.")
+        if testnet_key and len(testnet_key) < 20:
+            raise ValueError("Testnet API Key deve ter pelo menos 20 caracteres.")
+        if testnet_secret and len(testnet_secret) < 20:
+            raise ValueError("Testnet API Secret deve ter pelo menos 20 caracteres.")
+        if not testnet_key and self.binance_testnet_connected:
+            raise ValueError("Não é possível marcar Testnet como conectado sem chaves configuradas.")
+
+
+@dataclass(frozen=True)
+class SimulatedWallet:
+    """Carteira simulada independente da Binance."""
+    initial_capital: float = 10000.0
+    available_balance: float = 10000.0
+    invested_capital: float = 0.0
+    total_equity: float = 10000.0
+    realized_pnl: float = 0.0
+    unrealized_pnl: float = 0.0
+    updated_at: str = ""
+
+    def validate(self) -> None:
+        if self.initial_capital < 0:
+            raise ValueError("Capital inicial não pode ser negativo.")
+        if self.available_balance < 0:
+            raise ValueError("Saldo disponível não pode ser negativo.")
+        if self.invested_capital < 0:
+            raise ValueError("Capital investido não pode ser negativo.")
+
+
+@dataclass(frozen=True)
+class Position:
+    """Posição aberta simulada."""
+    id: int = 0
+    symbol: str = "BTCUSDT"
+    side: str = "long"  # "long" ou "short"
+    quantity: float = 0.0
+    entry_price: float = 0.0
+    avg_entry_price: float = 0.0
+    current_price: float = 0.0
+    stop_price: float = 0.0
+    take_profit_price: float = 0.0
+    strategy_id: str = ""
+    status: str = "open"  # "open", "closed", "stopped"
+    opened_at: str = ""
+    closed_at: str = ""
+    realized_pnl: float = 0.0
+    fees_paid: float = 0.0
+
+    def validate(self) -> None:
+        if self.side not in ("long", "short"):
+            raise ValueError("Side deve ser 'long' ou 'short'.")
+        if self.status not in ("open", "closed", "stopped"):
+            raise ValueError("Status inválido.")
+        if self.status == "open" and self.quantity <= 0:
+            raise ValueError("Quantidade deve ser positiva para posição aberta.")
+
+
+@dataclass(frozen=True)
+class Trade:
+    """Operação simulada executada."""
+    id: int = 0
+    position_id: int = 0
+    symbol: str = "BTCUSDT"
+    side: str = "buy"  # "buy" ou "sell"
+    quantity: float = 0.0
+    price: float = 0.0
+    fee: float = 0.0
+    spread_cost: float = 0.0
+    slippage_cost: float = 0.0
+    total_cost: float = 0.0
+    is_entry: bool = True  # True = entrada, False = saída
+    executed_at: str = ""
+    strategy_id: str = ""
+    cost_breakdown: str = ""  # JSON string
+
+    def validate(self) -> None:
+        if self.side not in ("buy", "sell"):
+            raise ValueError("Side deve ser 'buy' ou 'sell'.")
+        if self.quantity <= 0:
+            raise ValueError("Quantidade deve ser positiva.")
+        if self.price <= 0:
+            raise ValueError("Preço deve ser positivo.")
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    """Configuração de uma estratégia."""
+    id: str = ""
+    name: str = ""
+    enabled: bool = False
+    symbol: str = "BTCUSDT"
+    timeframe: str = "5m"
+    parameters: str = ""  # JSON string
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.path, timeout=30)
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.row_factory = sqlite3.Row
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _event(connection: sqlite3.Connection, kind: str, description: str) -> None:
+        connection.execute(
+            "INSERT INTO app_events (created_at, kind, description) VALUES (?, ?, ?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"), kind, description),
+        )
+
+    def initialize(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    workspace_name TEXT NOT NULL DEFAULT 'CryptoBot Lab',
+                    display_currency TEXT NOT NULL DEFAULT 'BRL',
+                    history_limit INTEGER NOT NULL DEFAULT 100,
+                    binance_api_key TEXT NOT NULL DEFAULT '',
+                    binance_api_secret TEXT NOT NULL DEFAULT '',
+                    binance_connected INTEGER NOT NULL DEFAULT 0,
+                    binance_last_checked_at TEXT NOT NULL DEFAULT '',
+                    binance_environment TEXT NOT NULL DEFAULT 'demo',
+                    binance_testnet_api_key TEXT NOT NULL DEFAULT '',
+                    binance_testnet_api_secret TEXT NOT NULL DEFAULT '',
+                    binance_testnet_connected INTEGER NOT NULL DEFAULT 0,
+                    binance_testnet_last_checked_at TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(settings)").fetchall()}
+            had_environment = "binance_environment" in columns
+            migrations = {
+                "binance_api_key": "TEXT NOT NULL DEFAULT ''",
+                "binance_api_secret": "TEXT NOT NULL DEFAULT ''",
+                "binance_connected": "INTEGER NOT NULL DEFAULT 0",
+                "binance_last_checked_at": "TEXT NOT NULL DEFAULT ''",
+                "binance_environment": "TEXT NOT NULL DEFAULT 'demo'",
+                "binance_testnet_api_key": "TEXT NOT NULL DEFAULT ''",
+                "binance_testnet_api_secret": "TEXT NOT NULL DEFAULT ''",
+                "binance_testnet_connected": "INTEGER NOT NULL DEFAULT 0",
+                "binance_testnet_last_checked_at": "TEXT NOT NULL DEFAULT ''",
+            }
+            for column_name, column_def in migrations.items():
+                if column_name not in columns:
+                    connection.execute(f"ALTER TABLE settings ADD COLUMN {column_name} {column_def}")
+
+            # Migração única para o Binance Demo: não limpa chaves Testnet existentes.
+            if not had_environment:
+                connection.execute(
+                    """UPDATE settings
+                       SET binance_environment = 'demo'
+                       WHERE id = 1"""
+                )
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS app_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    description TEXT NOT NULL
+                )
+            """)
+
+            # Carteira simulada
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS simulated_wallet (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    initial_capital REAL NOT NULL DEFAULT 10000.0,
+                    available_balance REAL NOT NULL DEFAULT 10000.0,
+                    invested_capital REAL NOT NULL DEFAULT 0.0,
+                    total_equity REAL NOT NULL DEFAULT 10000.0,
+                    realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+            """)
+
+            # Posições abertas/fechadas
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS positions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL DEFAULT 'BTCUSDT',
+                    side TEXT NOT NULL DEFAULT 'long',
+                    quantity REAL NOT NULL DEFAULT 0.0,
+                    entry_price REAL NOT NULL DEFAULT 0.0,
+                    avg_entry_price REAL NOT NULL DEFAULT 0.0,
+                    current_price REAL NOT NULL DEFAULT 0.0,
+                    stop_price REAL NOT NULL DEFAULT 0.0,
+                    take_profit_price REAL NOT NULL DEFAULT 0.0,
+                    strategy_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    opened_at TEXT NOT NULL DEFAULT '',
+                    closed_at TEXT NOT NULL DEFAULT '',
+                    realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    fees_paid REAL NOT NULL DEFAULT 0.0
+                )
+            """)
+
+            # Histórico de trades
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id INTEGER NOT NULL DEFAULT 0,
+                    symbol TEXT NOT NULL DEFAULT 'BTCUSDT',
+                    side TEXT NOT NULL DEFAULT 'buy',
+                    quantity REAL NOT NULL DEFAULT 0.0,
+                    price REAL NOT NULL DEFAULT 0.0,
+                    fee REAL NOT NULL DEFAULT 0.0,
+                    spread_cost REAL NOT NULL DEFAULT 0.0,
+                    slippage_cost REAL NOT NULL DEFAULT 0.0,
+                    total_cost REAL NOT NULL DEFAULT 0.0,
+                    is_entry INTEGER NOT NULL DEFAULT 1,
+                    executed_at TEXT NOT NULL DEFAULT '',
+                    strategy_id TEXT NOT NULL DEFAULT '',
+                    cost_breakdown TEXT NOT NULL DEFAULT ''
+                )
+            """)
+
+            # Configurações de estratégias
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS strategies (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    symbol TEXT NOT NULL DEFAULT 'BTCUSDT',
+                    timeframe TEXT NOT NULL DEFAULT '5m',
+                    parameters TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+            """)
+
+            # Inicializa carteira se não existir
+            result = connection.execute(
+                """INSERT OR IGNORE INTO simulated_wallet
+                   (id, initial_capital, available_balance, invested_capital, total_equity, realized_pnl, unrealized_pnl, updated_at)
+                   VALUES (1, 10000.0, 10000.0, 0.0, 10000.0, 0.0, 0.0, '')"""
+            )
+            if result.rowcount:
+                self._event(connection, "Sistema", "Carteira simulada inicializada com 10000 USDT.")
+
+            # Insere estratégia padrão EMA Trend se não existir
+            import json
+            default_params = json.dumps({
+                "ema_fast": 20,
+                "ema_slow": 50,
+                "atr_period": 14,
+                "atr_multiplier_stop": 2.0,
+                "atr_multiplier_trailing": 2.0,
+                "risk_per_trade_pct": 2.0,
+                "pullback_threshold_pct": 0.5,
+                "confirmation_candles": 2,
+            })
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            connection.execute(
+                """INSERT OR IGNORE INTO strategies
+                   (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                ("ema_trend", "EMA Trend Following", 0, "BTCUSDT", "5m", default_params, now, now)
+            )
+
+            result = connection.execute(
+                """INSERT OR IGNORE INTO settings
+                   (id, workspace_name, display_currency, history_limit,
+                    binance_api_key, binance_api_secret, binance_connected,
+                    binance_last_checked_at, binance_environment)
+                   VALUES (1, 'CryptoBot Lab', 'BRL', 100, '', '', 0, '', 'demo')"""
+            )
+            if result.rowcount:
+                self._event(connection, "Sistema", "Banco local inicializado.")
+
+    def load_settings(self) -> Settings:
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+        if row is None:
+            raise RuntimeError("As configurações locais não foram inicializadas.")
+        keys = set(row.keys())
+        settings = Settings(
+            binance_api_key=row["binance_api_key"] if "binance_api_key" in keys else "",
+            binance_api_secret=row["binance_api_secret"] if "binance_api_secret" in keys else "",
+            binance_connected=bool(row["binance_connected"]) if "binance_connected" in keys else False,
+            binance_last_checked_at=row["binance_last_checked_at"] if "binance_last_checked_at" in keys else "",
+            binance_environment=row["binance_environment"] if "binance_environment" in keys else "demo",
+            binance_testnet_api_key=row["binance_testnet_api_key"] if "binance_testnet_api_key" in keys else "",
+            binance_testnet_api_secret=row["binance_testnet_api_secret"] if "binance_testnet_api_secret" in keys else "",
+            binance_testnet_connected=bool(row["binance_testnet_connected"]) if "binance_testnet_connected" in keys else False,
+            binance_testnet_last_checked_at=row["binance_testnet_last_checked_at"] if "binance_testnet_last_checked_at" in keys else "",
+        )
+        settings.validate()
+        return settings
+
+    def save_settings(self, settings: Settings) -> None:
+        settings.validate()
+        clean_key = settings.binance_api_key.strip()
+        clean_secret = settings.binance_api_secret.strip()
+        clean_testnet_key = settings.binance_testnet_api_key.strip()
+        clean_testnet_secret = settings.binance_testnet_api_secret.strip()
+        with self.connection() as connection:
+            connection.execute(
+                """UPDATE settings
+                   SET binance_api_key = ?,
+                       binance_api_secret = ?,
+                       binance_connected = ?,
+                       binance_last_checked_at = ?,
+                       binance_environment = ?,
+                       binance_testnet_api_key = ?,
+                       binance_testnet_api_secret = ?,
+                       binance_testnet_connected = ?,
+                       binance_testnet_last_checked_at = ?
+                   WHERE id = 1""",
+                (
+                    clean_key,
+                    clean_secret,
+                    1 if settings.binance_connected else 0,
+                    settings.binance_last_checked_at.strip(),
+                    settings.binance_environment,
+                    clean_testnet_key,
+                    clean_testnet_secret,
+                    1 if settings.binance_testnet_connected else 0,
+                    settings.binance_testnet_last_checked_at.strip(),
+                ),
+            )
+            status_text = "conectada" if settings.binance_connected else "desconectada"
+            self._event(connection, "Configurações", f"Chaves da Binance Demo atualizadas ({status_text}).")
+
+    # ==================== CARTEIRA SIMULADA ====================
+    def load_wallet(self) -> SimulatedWallet:
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM simulated_wallet WHERE id = 1").fetchone()
+        if row is None:
+            raise RuntimeError("Carteira simulada não inicializada.")
+        keys = set(row.keys())
+        wallet = SimulatedWallet(
+            initial_capital=row["initial_capital"] if "initial_capital" in keys else 10000.0,
+            available_balance=row["available_balance"] if "available_balance" in keys else 10000.0,
+            invested_capital=row["invested_capital"] if "invested_capital" in keys else 0.0,
+            total_equity=row["total_equity"] if "total_equity" in keys else 10000.0,
+            realized_pnl=row["realized_pnl"] if "realized_pnl" in keys else 0.0,
+            unrealized_pnl=row["unrealized_pnl"] if "unrealized_pnl" in keys else 0.0,
+            updated_at=row["updated_at"] if "updated_at" in keys else "",
+        )
+        wallet.validate()
+        return wallet
+
+    def save_wallet(self, wallet: SimulatedWallet) -> None:
+        wallet.validate()
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connection() as connection:
+            connection.execute(
+                """UPDATE simulated_wallet
+                   SET initial_capital = ?,
+                       available_balance = ?,
+                       invested_capital = ?,
+                       total_equity = ?,
+                       realized_pnl = ?,
+                       unrealized_pnl = ?,
+                       updated_at = ?
+                   WHERE id = 1""",
+                (
+                    wallet.initial_capital,
+                    wallet.available_balance,
+                    wallet.invested_capital,
+                    wallet.total_equity,
+                    wallet.realized_pnl,
+                    wallet.unrealized_pnl,
+                    now,
+                ),
+            )
+            self._event(connection, "Carteira", "Carteira simulada atualizada.")
+
+    def reset_wallet(self, initial_capital: float = 10000.0) -> SimulatedWallet:
+        """Reseta a carteira para capital inicial."""
+        wallet = SimulatedWallet(
+            initial_capital=initial_capital,
+            available_balance=initial_capital,
+            invested_capital=0.0,
+            total_equity=initial_capital,
+            realized_pnl=0.0,
+            unrealized_pnl=0.0,
+            updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+        self.save_wallet(wallet)
+        return wallet
+
+    # ==================== POSIÇÕES ====================
+    def create_position(self, position: Position) -> int:
+        position.validate()
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """INSERT INTO positions
+                   (symbol, side, quantity, entry_price, avg_entry_price, current_price,
+                    stop_price, take_profit_price, strategy_id, status, opened_at, closed_at,
+                    realized_pnl, fees_paid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    position.symbol,
+                    position.side,
+                    position.quantity,
+                    position.entry_price,
+                    position.avg_entry_price,
+                    position.current_price,
+                    position.stop_price,
+                    position.take_profit_price,
+                    position.strategy_id,
+                    position.status,
+                    now,
+                    position.closed_at,
+                    position.realized_pnl,
+                    position.fees_paid,
+                ),
+            )
+            self._event(connection, "Posição", f"Nova posição {position.side} {position.symbol} aberta.")
+            return cursor.lastrowid
+
+    def update_position(self, position: Position) -> None:
+        position.validate()
+        with self.connection() as connection:
+            connection.execute(
+                """UPDATE positions
+                   SET symbol = ?,
+                       side = ?,
+                       quantity = ?,
+                       entry_price = ?,
+                       avg_entry_price = ?,
+                       current_price = ?,
+                       stop_price = ?,
+                       take_profit_price = ?,
+                       strategy_id = ?,
+                       status = ?,
+                       opened_at = ?,
+                       closed_at = ?,
+                       realized_pnl = ?,
+                       fees_paid = ?
+                   WHERE id = ?""",
+                (
+                    position.symbol,
+                    position.side,
+                    position.quantity,
+                    position.entry_price,
+                    position.avg_entry_price,
+                    position.current_price,
+                    position.stop_price,
+                    position.take_profit_price,
+                    position.strategy_id,
+                    position.status,
+                    position.opened_at,
+                    position.closed_at,
+                    position.realized_pnl,
+                    position.fees_paid,
+                    position.id,
+                ),
+            )
+            if position.status in ("closed", "stopped"):
+                self._event(connection, "Posição", f"Posição {position.id} {position.status}.")
+
+    def get_open_position(self, strategy_id: str) -> Position | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM positions WHERE strategy_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (strategy_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        keys = set(row.keys())
+        return Position(
+            id=row["id"],
+            symbol=row["symbol"],
+            side=row["side"],
+            quantity=row["quantity"],
+            entry_price=row["entry_price"],
+            avg_entry_price=row["avg_entry_price"],
+            current_price=row["current_price"],
+            stop_price=row["stop_price"],
+            take_profit_price=row["take_profit_price"],
+            strategy_id=row["strategy_id"],
+            status=row["status"],
+            opened_at=row["opened_at"],
+            closed_at=row["closed_at"],
+            realized_pnl=row["realized_pnl"],
+            fees_paid=row["fees_paid"],
+        )
+
+    def get_position(self, position_id: int) -> Position | None:
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM positions WHERE id = ?", (position_id,)).fetchone()
+        if row is None:
+            return None
+        keys = set(row.keys())
+        return Position(
+            id=row["id"],
+            symbol=row["symbol"],
+            side=row["side"],
+            quantity=row["quantity"],
+            entry_price=row["entry_price"],
+            avg_entry_price=row["avg_entry_price"],
+            current_price=row["current_price"],
+            stop_price=row["stop_price"],
+            take_profit_price=row["take_profit_price"],
+            strategy_id=row["strategy_id"],
+            status=row["status"],
+            opened_at=row["opened_at"],
+            closed_at=row["closed_at"],
+            realized_pnl=row["realized_pnl"],
+            fees_paid=row["fees_paid"],
+        )
+
+    def get_all_positions(self, strategy_id: str | None = None) -> list[Position]:
+        with self.connection() as connection:
+            if strategy_id:
+                rows = connection.execute(
+                    "SELECT * FROM positions WHERE strategy_id = ? ORDER BY id DESC",
+                    (strategy_id,)
+                ).fetchall()
+            else:
+                rows = connection.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
+        positions = []
+        for row in rows:
+            keys = set(row.keys())
+            positions.append(Position(
+                id=row["id"],
+                symbol=row["symbol"],
+                side=row["side"],
+                quantity=row["quantity"],
+                entry_price=row["entry_price"],
+                avg_entry_price=row["avg_entry_price"],
+                current_price=row["current_price"],
+                stop_price=row["stop_price"],
+                take_profit_price=row["take_profit_price"],
+                strategy_id=row["strategy_id"],
+                status=row["status"],
+                opened_at=row["opened_at"],
+                closed_at=row["closed_at"],
+                realized_pnl=row["realized_pnl"],
+                fees_paid=row["fees_paid"],
+            ))
+        return positions
+
+    # ==================== TRADES ====================
+    def create_trade(self, trade: Trade) -> int:
+        trade.validate()
+        import json
+        cost_breakdown_json = json.dumps(trade.cost_breakdown) if trade.cost_breakdown else ""
+        with self.connection() as connection:
+            cursor = connection.execute(
+                """INSERT INTO trades
+                   (position_id, symbol, side, quantity, price, fee, spread_cost,
+                    slippage_cost, total_cost, is_entry, executed_at, strategy_id, cost_breakdown)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    trade.position_id,
+                    trade.symbol,
+                    trade.side,
+                    trade.quantity,
+                    trade.price,
+                    trade.fee,
+                    trade.spread_cost,
+                    trade.slippage_cost,
+                    trade.total_cost,
+                    1 if trade.is_entry else 0,
+                    trade.executed_at,
+                    trade.strategy_id,
+                    cost_breakdown_json,
+                ),
+            )
+            self._event(connection, "Trade", f"Trade {trade.side} {trade.symbol} @ {trade.price} registrado.")
+            return cursor.lastrowid
+
+    def get_trades_for_position(self, position_id: int) -> list[Trade]:
+        import json
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM trades WHERE position_id = ? ORDER BY id",
+                (position_id,)
+            ).fetchall()
+        trades = []
+        for row in rows:
+            keys = set(row.keys())
+            cb = row["cost_breakdown"]
+            cost_breakdown = json.loads(cb) if cb else ""
+            trades.append(Trade(
+                id=row["id"],
+                position_id=row["position_id"],
+                symbol=row["symbol"],
+                side=row["side"],
+                quantity=row["quantity"],
+                price=row["price"],
+                fee=row["fee"],
+                spread_cost=row["spread_cost"],
+                slippage_cost=row["slippage_cost"],
+                total_cost=row["total_cost"],
+                is_entry=bool(row["is_entry"]),
+                executed_at=row["executed_at"],
+                strategy_id=row["strategy_id"],
+                cost_breakdown=cost_breakdown,
+            ))
+        return trades
+
+    def get_all_trades(self, strategy_id: str | None = None, limit: int = 100) -> list[Trade]:
+        import json
+        with self.connection() as connection:
+            if strategy_id:
+                rows = connection.execute(
+                    "SELECT * FROM trades WHERE strategy_id = ? ORDER BY id DESC LIMIT ?",
+                    (strategy_id, limit)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM trades ORDER BY id DESC LIMIT ?",
+                    (limit,)
+                ).fetchall()
+        trades = []
+        for row in rows:
+            keys = set(row.keys())
+            cb = row["cost_breakdown"]
+            cost_breakdown = json.loads(cb) if cb else ""
+            trades.append(Trade(
+                id=row["id"],
+                position_id=row["position_id"],
+                symbol=row["symbol"],
+                side=row["side"],
+                quantity=row["quantity"],
+                price=row["price"],
+                fee=row["fee"],
+                spread_cost=row["spread_cost"],
+                slippage_cost=row["slippage_cost"],
+                total_cost=row["total_cost"],
+                is_entry=bool(row["is_entry"]),
+                executed_at=row["executed_at"],
+                strategy_id=row["strategy_id"],
+                cost_breakdown=cost_breakdown,
+            ))
+        return trades
+
+    # ==================== ESTRATÉGIAS ====================
+    def load_strategies(self) -> list[StrategyConfig]:
+        with self.connection() as connection:
+            rows = connection.execute("SELECT * FROM strategies ORDER BY id").fetchall()
+        strategies = []
+        for row in rows:
+            keys = set(row.keys())
+            strategies.append(StrategyConfig(
+                id=row["id"],
+                name=row["name"],
+                enabled=bool(row["enabled"]),
+                symbol=row["symbol"],
+                timeframe=row["timeframe"],
+                parameters=row["parameters"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            ))
+        return strategies
+
+    def get_strategy(self, strategy_id: str) -> StrategyConfig | None:
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        if row is None:
+            return None
+        keys = set(row.keys())
+        return StrategyConfig(
+            id=row["id"],
+            name=row["name"],
+            enabled=bool(row["enabled"]),
+            symbol=row["symbol"],
+            timeframe=row["timeframe"],
+            parameters=row["parameters"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def save_strategy(self, strategy: StrategyConfig) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connection() as connection:
+            connection.execute(
+                """INSERT OR REPLACE INTO strategies
+                   (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    strategy.id,
+                    strategy.name,
+                    1 if strategy.enabled else 0,
+                    strategy.symbol,
+                    strategy.timeframe,
+                    strategy.parameters,
+                    strategy.created_at or now,
+                    now,
+                ),
+            )
+            self._event(connection, "Estratégia", f"Estratégia {strategy.id} salva ({'ativada' if strategy.enabled else 'desativada'}).")
+
+    def toggle_strategy(self, strategy_id: str, enabled: bool) -> StrategyConfig | None:
+        strategy = self.get_strategy(strategy_id)
+        if strategy is None:
+            return None
+        new_strategy = StrategyConfig(
+            id=strategy.id,
+            name=strategy.name,
+            enabled=enabled,
+            symbol=strategy.symbol,
+            timeframe=strategy.timeframe,
+            parameters=strategy.parameters,
+            created_at=strategy.created_at,
+            updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+        self.save_strategy(new_strategy)
+        return new_strategy
