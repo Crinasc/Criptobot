@@ -91,12 +91,22 @@ def strategies(database: Database) -> None:
             with head_col:
                 st.markdown(f"**{strategy.name}**  ·  `{strategy.symbol}`  ·  {strategy.timeframe}")
             with toggle_col:
-                enabled = st.toggle(
-                    "Ativa" if strategy.enabled else "Inativa",
-                    value=strategy.enabled,
-                    key=f"strategy_toggle_{strategy.id}",
-                    disabled=not is_supported,
-                )
+                if is_supported:
+                    enabled = st.toggle(
+                        "Ativa" if strategy.enabled else "Inativa",
+                        value=strategy.enabled,
+                        key=f"strategy_toggle_{strategy.id}",
+                    )
+                else:
+                    # Estratégia antiga sem classe no código: não opera, então o
+                    # controle aparece desligado e identificado, em vez de "Ativa".
+                    enabled = False
+                    st.toggle(
+                        "Sem código",
+                        value=False,
+                        key=f"strategy_toggle_{strategy.id}",
+                        disabled=True,
+                    )
             if is_supported and enabled != strategy.enabled:
                 _toggle_and_sync(database, strategy.id, enabled)
                 st.rerun()
