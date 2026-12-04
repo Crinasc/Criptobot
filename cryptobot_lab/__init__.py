@@ -9,7 +9,14 @@ from cryptobot_lab.cost_calculator import (
 )
 from cryptobot_lab.engine import ExecutionEngine, ExecutionResult, SimulatedWalletManager
 from cryptobot_lab.indicators import Indicators, Candle, EMA, ATR
-from cryptobot_lab.strategy import StrategyBase, EMATrendStrategy, Signal, SignalType
+from cryptobot_lab.strategy import (
+    StrategyBase,
+    EmaFlowStrategy,
+    SupertrendSarStrategy,
+    DonchianTurtleStrategy,
+    Signal,
+    SignalType
+)
 
 __all__ = [
     "CommissionInfo",
@@ -25,7 +32,9 @@ __all__ = [
     "EMA",
     "ATR",
     "StrategyBase",
-    "EMATrendStrategy",
+    "EmaFlowStrategy",
+    "SupertrendSarStrategy",
+    "DonchianTurtleStrategy",
     "Signal",
     "SignalType",
 ]

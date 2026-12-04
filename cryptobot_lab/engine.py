@@ -1,10 +1,9 @@
 """Carteira simulada e motor de execução de operações."""
 
-import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from typing import Any, Callable
 
 from cryptobot_lab.cost_calculator import CostCalculator, CostBreakdown
@@ -160,6 +159,32 @@ class ExecutionEngine:
         self.demo_client_factory = demo_client_factory
         self.logger = logging.getLogger("cryptobot_lab.engine")
 
+    def _entry_fee_share(self, position: Position, quantity: float) -> float:
+        """Parte da taxa de entrada que pertence à quantidade sendo encerrada.
+
+        Usa as taxas reais das ordens de compra gravadas para a posição. Sem
+        isso, o P&L realizado da posição ficava maior que o P&L da corretora.
+        """
+        if quantity <= 0:
+            return 0.0
+        try:
+            entry_trades = [
+                trade
+                for trade in self.db.get_trades_for_position(position.id)
+                if trade.is_entry
+            ]
+        except Exception:
+            entry_trades = []
+        entry_fees = sum(trade.fee for trade in entry_trades)
+        # A fração usa a quantidade TOTAL comprada, não a quantidade restante:
+        # em fechamentos parciais a taxa de entrada seria cobrada duas vezes.
+        entry_quantity = sum(trade.quantity for trade in entry_trades)
+        if entry_quantity <= 0:
+            entry_quantity = position.quantity
+        if entry_quantity <= 0 or entry_fees <= 0:
+            return 0.0
+        return entry_fees * min(1.0, quantity / entry_quantity)
+
     def _build_demo_client(self, settings):
         """Cria o cliente da Binance usado para enviar ordens reais na Demo."""
         if self.demo_client_factory is not None:
@@ -219,7 +244,6 @@ class ExecutionEngine:
             result = client.get_balances(("USDT",))
             if not result.get("success"):
                 return None
-
             free_usdt = float(result["data"].get("USDT", {}).get("free", 0.0))
             positions = [p for p in self.db.get_all_positions() if p.status == "open"]
             marks = prices or {}
@@ -277,6 +301,13 @@ class ExecutionEngine:
         if position and position.side == "short":
             return self._execute_demo_buy_to_close_short(
                 settings, position, symbol, price, quantity, usdt_amount
+            )
+        if position and position.side == "long":
+            return ExecutionResult(False, "Já existe posição long aberta para esta estratégia.")
+        if stop_price <= 0:
+            return ExecutionResult(
+                False,
+                "Operação recusada: toda entrada precisa de stop loss.",
             )
 
         try:
@@ -387,6 +418,7 @@ class ExecutionEngine:
                 "base_commission": fill["base_commission"],
                 "quote_commission": fill["quote_commission"],
             },
+            exchange_order_id=f"demo:{fill['order_id']}",
         )
         self.db.create_trade(trade)
         self.sync_wallet_from_demo(avg_price)
@@ -402,112 +434,6 @@ class ExecutionEngine:
             wallet=self.db.load_wallet(),
         )
 
-    def _execute_demo_sell_to_open_short(
-        self,
-        settings,
-        strategy_id: str,
-        symbol: str,
-        price: float,
-        quantity: float | None,
-        usdt_amount: float | None,
-        stop_price: float,
-    ) -> ExecutionResult:
-        """Abre short simulado (Spot Demo não tem margem short nativa)."""
-        if quantity is None and usdt_amount is not None:
-            quantity = usdt_amount / price
-        elif quantity is None:
-            return ExecutionResult(False, "Deve informar quantity ou usdt_amount")
-
-        quantity = self._round_qty(quantity)
-        if quantity <= 0:
-            return ExecutionResult(False, "Quantidade inválida após arredondamento.")
-
-        notional = quantity * price
-        can_open, msg = self.wallet_manager.can_open_position(notional)
-        if not can_open:
-            return ExecutionResult(False, msg)
-
-        cost_breakdown = None
-        calculator = self._get_cost_calculator()
-        total_cost = 0.0
-        fee = 0.0
-        spread_cost = 0.0
-        slippage_cost = 0.0
-        if calculator:
-            leg = calculator.calculate_single_leg(
-                price=price, quantity=quantity, is_buy=False, is_maker=False
-            )
-            fee = leg["fee"]
-            spread_cost = leg["spread_cost"]
-            slippage_cost = leg["slippage_cost"]
-            total_cost = leg["total_cost"]
-            cost_breakdown = CostBreakdown(
-                gross_value=0.0,
-                buy_fee=0.0,
-                sell_fee=fee,
-                spread_cost=spread_cost,
-                slippage_cost=slippage_cost,
-                total_costs=total_cost,
-                net_profit=-total_cost,
-                entry_price=0.0,
-                exit_price=price,
-                quantity=quantity,
-                side="sell",
-                is_maker=False,
-                commission_used=leg["commission_used"],
-                spread_pct_used=leg["spread_pct"],
-                slippage_pct_used=0.0,
-            )
-
-        required_margin = notional + total_cost
-        self.wallet_manager.reserve_margin(required_margin)
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        position = Position(
-            id=0,
-            symbol=symbol,
-            side="short",
-            quantity=quantity,
-            entry_price=price,
-            avg_entry_price=price,
-            current_price=price,
-            stop_price=stop_price,
-            take_profit_price=0.0,
-            strategy_id=strategy_id,
-            status="open",
-            opened_at=now,
-            closed_at="",
-            realized_pnl=0.0,
-            fees_paid=total_cost,
-        )
-        position_id = self.db.create_position(position)
-        position = Position(**{**position.__dict__, "id": position_id})
-        trade = Trade(
-            id=0,
-            position_id=position_id,
-            symbol=symbol,
-            side="sell",
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            spread_cost=spread_cost,
-            slippage_cost=slippage_cost,
-            total_cost=total_cost,
-            is_entry=True,
-            executed_at=now,
-            strategy_id=strategy_id,
-            cost_breakdown=cost_breakdown.to_dict() if cost_breakdown else "",
-        )
-        self.db.create_trade(trade)
-        # Mantém saldo coerente com a Demo quando possível.
-        self.sync_wallet_from_demo(price)
-        return ExecutionResult(
-            success=True,
-            message=f"Short DEMO (simulado) aberto: {quantity} {symbol} @ {price:,.2f}",
-            position=position,
-            trade=trade,
-            wallet=self.db.load_wallet(),
-            cost_breakdown=cost_breakdown,
-        )
 
     def _execute_demo_buy_to_close_short(
         self,
@@ -560,7 +486,7 @@ class ExecutionEngine:
             )
 
         gross_pnl = (position.avg_entry_price - price) * quantity
-        net_pnl = gross_pnl - total_cost
+        net_pnl = gross_pnl - total_cost - self._entry_fee_share(position, quantity)
         remaining = position.quantity - quantity
         if remaining <= 0.000001:
             remaining = 0.0
@@ -624,11 +550,12 @@ class ExecutionEngine:
         close_position: bool,
         stop_price: float = 0.0,
     ) -> ExecutionResult:
-        """Venda MARKET na Demo: fecha long ou abre short."""
+        """Venda MARKET na Demo: fecha posição long."""
         position = self.db.get_open_position(strategy_id)
         if not position or position.side != "long":
-            return self._execute_demo_sell_to_open_short(
-                settings, strategy_id, symbol, price, quantity, stop_price
+            return ExecutionResult(
+                False,
+                "Nenhuma posição long aberta para vender. Abrir short não é permitido.",
             )
 
         try:
@@ -665,7 +592,11 @@ class ExecutionEngine:
 
         avg_price = fill["avg_price"]
         gross_pnl = (avg_price - position.avg_entry_price) * fill["executed_qty"]
-        net_pnl = gross_pnl - fill["fee_quote"]
+        net_pnl = (
+            gross_pnl
+            - fill["fee_quote"]
+            - self._entry_fee_share(position, fill["executed_qty"])
+        )
         remaining = position.quantity - fill["executed_qty"]
         # Poeira abaixo do step size é tratada como posição encerrada.
         if remaining < rules["step_size"] or remaining <= 0:
@@ -715,6 +646,7 @@ class ExecutionEngine:
                 "base_commission": fill["base_commission"],
                 "quote_commission": fill["quote_commission"],
             },
+            exchange_order_id=f"demo:{fill['order_id']}",
         )
         self.db.create_trade(trade)
         self.sync_wallet_from_demo(avg_price, realized_delta=net_pnl)
@@ -746,13 +678,21 @@ class ExecutionEngine:
         - Sem posição aberta: abre LONG.
         - Com posição SHORT aberta: fecha (total ou parcial) o SHORT.
         """
+        position = self.db.get_open_position(strategy_id)
+        if position and position.side == "long":
+            return ExecutionResult(False, "Já existe posição long aberta para esta estratégia.")
+        if position is None and stop_price <= 0:
+            return ExecutionResult(
+                False,
+                "Operação recusada: toda entrada precisa de stop loss.",
+            )
+
         settings = self.db.load_settings()
         if settings.execution_mode == "demo":
             return self._execute_demo_buy(
                 settings, strategy_id, symbol, price, quantity, usdt_amount, stop_price
             )
 
-        position = self.db.get_open_position(strategy_id)
         if position and position.side == "short":
             return self._close_short_position(
                 position, price, quantity, usdt_amount, is_maker=is_maker
@@ -909,7 +849,7 @@ class ExecutionEngine:
             )
 
         gross_pnl = (position.avg_entry_price - price) * quantity
-        net_pnl = gross_pnl - total_cost
+        net_pnl = gross_pnl - total_cost - self._entry_fee_share(position, quantity)
         remaining = position.quantity - quantity
         if remaining <= 0.000001:
             remaining = 0.0
@@ -980,7 +920,7 @@ class ExecutionEngine:
         Executa venda simulada.
 
         - Com posição LONG aberta: fecha (total ou parcial) o LONG.
-        - Sem posição aberta: abre SHORT.
+        - Sem posição aberta: recusa (o app não abre shorts).
         """
         settings = self.db.load_settings()
         if settings.execution_mode == "demo":
@@ -993,7 +933,10 @@ class ExecutionEngine:
             return self._close_long_position(position, price, quantity, close_position, is_maker)
         if position and position.side == "short":
             return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
-        return self._open_short_position(strategy_id, symbol, price, quantity, is_maker, stop_price)
+        return ExecutionResult(
+            False,
+            "Nenhuma posição long aberta para vender. Abrir short não é permitido.",
+        )
 
     def _close_long_position(
         self,
@@ -1042,7 +985,7 @@ class ExecutionEngine:
             )
 
         gross_pnl = (price - position.avg_entry_price) * quantity
-        net_pnl = gross_pnl - total_cost
+        net_pnl = gross_pnl - total_cost - self._entry_fee_share(position, quantity)
         remaining_qty = position.quantity - quantity
         new_fees = position.fees_paid + total_cost
         new_realized = position.realized_pnl + net_pnl
@@ -1117,105 +1060,6 @@ class ExecutionEngine:
             cost_breakdown=cost_breakdown,
         )
 
-    def _open_short_position(
-        self,
-        strategy_id: str,
-        symbol: str,
-        price: float,
-        quantity: float | None,
-        is_maker: bool,
-        stop_price: float,
-    ) -> ExecutionResult:
-        if quantity is None:
-            return ExecutionResult(False, "Deve informar quantity para abrir short.")
-        quantity = self._round_qty(quantity)
-        if quantity <= 0:
-            return ExecutionResult(False, "Quantidade inválida após arredondamento.")
-
-        notional = quantity * price
-        can_open, msg = self.wallet_manager.can_open_position(notional)
-        if not can_open:
-            return ExecutionResult(False, msg)
-
-        cost_breakdown = None
-        calculator = self._get_cost_calculator()
-        total_cost = 0.0
-        fee = 0.0
-        spread_cost = 0.0
-        slippage_cost = 0.0
-        if calculator:
-            leg = calculator.calculate_single_leg(
-                price=price, quantity=quantity, is_buy=False, is_maker=is_maker
-            )
-            fee = leg["fee"]
-            spread_cost = leg["spread_cost"]
-            slippage_cost = leg["slippage_cost"]
-            total_cost = leg["total_cost"]
-            cost_breakdown = CostBreakdown(
-                gross_value=0.0,
-                buy_fee=0.0,
-                sell_fee=fee,
-                spread_cost=spread_cost,
-                slippage_cost=slippage_cost,
-                total_costs=total_cost,
-                net_profit=-total_cost,
-                entry_price=0.0,
-                exit_price=price,
-                quantity=quantity,
-                side="sell",
-                is_maker=is_maker,
-                commission_used=leg["commission_used"],
-                spread_pct_used=leg["spread_pct"],
-                slippage_pct_used=0.0,
-            )
-
-        required_margin = notional + total_cost
-        self.wallet_manager.reserve_margin(required_margin)
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        position = Position(
-            id=0,
-            symbol=symbol,
-            side="short",
-            quantity=quantity,
-            entry_price=price,
-            avg_entry_price=price,
-            current_price=price,
-            stop_price=stop_price,
-            take_profit_price=0.0,
-            strategy_id=strategy_id,
-            status="open",
-            opened_at=now,
-            closed_at="",
-            realized_pnl=0.0,
-            fees_paid=total_cost,
-        )
-        position_id = self.db.create_position(position)
-        position = Position(**{**position.__dict__, "id": position_id})
-        trade = Trade(
-            id=0,
-            position_id=position_id,
-            symbol=symbol,
-            side="sell",
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            spread_cost=spread_cost,
-            slippage_cost=slippage_cost,
-            total_cost=total_cost,
-            is_entry=True,
-            executed_at=now,
-            strategy_id=strategy_id,
-            cost_breakdown=cost_breakdown.to_dict() if cost_breakdown else "",
-        )
-        self.db.create_trade(trade)
-        return ExecutionResult(
-            success=True,
-            message=f"Short aberto: {quantity} {symbol} @ {price}",
-            position=position,
-            trade=trade,
-            wallet=self.db.load_wallet(),
-            cost_breakdown=cost_breakdown,
-        )
 
     def update_position_price(self, strategy_id: str, current_price: float) -> Position | None:
         """Atualiza preço atual da posição e P&L não realizado."""

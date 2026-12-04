@@ -37,6 +37,9 @@ class AppTests(unittest.TestCase):
         self.db.initialize()
 
     def tearDown(self):
+        from cryptobot_lab.auto_sync import stop_auto_sync
+
+        stop_auto_sync(self.db)
         logger = logging.getLogger("cryptobot_lab")
         for handler in logger.handlers[:]:
             logger.removeHandler(handler)
@@ -110,6 +113,57 @@ class AppTests(unittest.TestCase):
         self.assertIn("Saldo total", body)
         self.assertIn("BTC/USDT", body)
         self.assertNotIn("ilustrativ", body.lower())
+
+    def test_dashboard_shows_open_positions_with_live_price(self):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        position_id = self.db.create_position(
+            Position(
+                symbol="BTCUSDT",
+                side="long",
+                quantity=0.01,
+                entry_price=50000.0,
+                avg_entry_price=50000.0,
+                current_price=51000.0,
+                stop_price=49000.0,
+                strategy_id="ema_flow",
+                status="open",
+                opened_at=now,
+                fees_paid=0.05,
+            )
+        )
+        self.db.create_trade(
+            Trade(
+                position_id=position_id,
+                symbol="BTCUSDT",
+                side="buy",
+                quantity=0.01,
+                price=50000.0,
+                fee=0.05,
+                is_entry=True,
+                executed_at=now,
+                strategy_id="ema_flow",
+            )
+        )
+
+        app = self._run_page(
+            "from cryptobot_lab.pages.dashboard import dashboard\n"
+            "dashboard(db.load_settings(), db)\n"
+        )
+        self.assertFalse(app.exception)
+        self.assertFalse(app.error)
+
+        body = " ".join(item.value for item in app.markdown)
+        self.assertIn("Posições abertas", body)
+        self.assertIn("ema_flow", body)
+        self.assertTrue(
+            any("entrada 50.000,00" in item.value for item in app.caption)
+        )
+        self.assertTrue(
+            any("51.000,00" in item.value for item in app.metric)
+        )
+        self.assertTrue(
+            any("49.000,00" in item.value for item in app.metric)
+        )
 
     def test_transactions_page_shows_only_database_trades(self):
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")

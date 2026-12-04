@@ -15,7 +15,12 @@ TIME_SYNC_INTERVAL_S = 60
 
 
 class BinanceClient:
-    def __init__(self, settings: Settings, client_factory: Callable[..., Any] = Client):
+    def __init__(
+        self,
+        settings: Settings,
+        client_factory: Callable[..., Any] = Client,
+        timeout: int = 20,
+    ):
         self.settings = settings
         self.client = None
         self._last_time_sync = 0.0
@@ -24,7 +29,7 @@ class BinanceClient:
                 self.client = client_factory(
                     settings.binance_testnet_api_key.strip(),
                     settings.binance_testnet_api_secret.strip(),
-                    {"timeout": 20},
+                    {"timeout": timeout},
                     testnet=True,
                     ping=False,
                 )
@@ -32,7 +37,7 @@ class BinanceClient:
                 self.client = client_factory(
                     settings.binance_api_key.strip(),
                     settings.binance_api_secret.strip(),
-                    {"timeout": 20},
+                    {"timeout": timeout},
                     demo=True,
                     ping=False,
                 )
@@ -267,6 +272,222 @@ class BinanceClient:
             return {"success": True, "data": balances}
         except Exception as exc:
             return self._error_result(exc, "consultar saldos")
+
+    def get_asset_balances(self) -> dict[str, Any]:
+        """Retorna apenas os ativos com saldo (livre + bloqueado) maior que zero."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+
+        try:
+            account = self._signed_request(self.client.get_account)
+            balances: dict[str, float] = {}
+            for item in account.get("balances", []):
+                total = float(item.get("free", 0.0)) + float(item.get("locked", 0.0))
+                if total > 0:
+                    balances[item["asset"]] = total
+            return {"success": True, "data": balances}
+        except Exception as exc:
+            return self._error_result(exc, "consultar ativos")
+
+    _STABLECOINS = {
+        "USDT",
+        "USDC",
+        "BUSD",
+        "FDUSD",
+        "TUSD",
+        "DAI",
+        "USDP",
+        "USD",
+    }
+
+    # Moedas usadas como intermediárias quando o ativo não tem par direto em
+    # USDT (ex.: fiat cotada como USDTBRL ou cripto cotada como BTCJPY).
+    _CONVERSION_QUOTES = ("USDC", "FDUSD", "TUSD", "BUSD", "BTC", "ETH", "BNB")
+
+    def _price_in_usdt(
+        self,
+        asset: str,
+        price_map: dict[str, float],
+        depth: int = 0,
+    ) -> float:
+        """Preço de um ativo em USDT, tentando pares diretos e inversos.
+
+        Muitos saldos (principalmente fiat e ativos exóticos) não têm par
+        ``ATIVOUSDT``; nesses casos a Binance negocia ``USDTATIVO`` ou o ativo
+        contra BTC/outra stablecoin. Sem essa conversão o ativo seria somado
+        como zero e o total ficaria menor que o da conta.
+        """
+        if asset in self._STABLECOINS:
+            return 1.0
+        if depth > 3:
+            return 0.0
+
+        direct = price_map.get(f"{asset}USDT")
+        if direct:
+            return direct
+
+        # Fiat cotada ao contrário: USDTBRL = quantos BRL valem 1 USDT.
+        inverse = price_map.get(f"USDT{asset}")
+        if inverse:
+            return 1.0 / inverse
+
+        for quote in self._CONVERSION_QUOTES:
+            if quote == asset:
+                continue
+            quote_price = self._price_in_usdt(quote, price_map, depth + 1)
+            if quote_price <= 0:
+                continue
+            direct_quote = price_map.get(f"{asset}{quote}")
+            if direct_quote:
+                return direct_quote * quote_price
+            inverse_quote = price_map.get(f"{quote}{asset}")
+            if inverse_quote:
+                return quote_price / inverse_quote
+        return 0.0
+
+    def get_account_overview(self) -> dict[str, Any]:
+        """Saldo real da conta, já valorizado em USDT.
+
+        Consulta os saldos livres/bloqueados e a tabela de preços da Binance em
+        uma única chamada. Retorna ``total_usdt``, ``available_usdt`` (parcela
+        livre), ``cash_usdt`` (stablecoins livres) e ``invested_usdt`` (ativos
+        que não são stablecoin). Ativos sem nenhuma cotação são devolvidos em
+        ``unpriced_assets`` para não sumirem silenciosamente.
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+
+        try:
+            account = self._signed_request(self.client.get_account)
+        except Exception as exc:
+            return self._error_result(exc, "consultar saldo da conta")
+
+        price_map: dict[str, float] = {}
+        try:
+            for item in self.client.get_all_tickers():
+                symbol = str(item.get("symbol", ""))
+                if symbol:
+                    price_map[symbol] = float(item.get("price", 0.0) or 0.0)
+        except Exception:
+            # Sem a tabela de preços, ainda mostramos ao menos as stablecoins.
+            price_map = {}
+
+        balances: dict[str, dict[str, float]] = {}
+        unpriced_assets: list[dict[str, Any]] = []
+        total_usdt = 0.0
+        available_usdt = 0.0
+        invested_usdt = 0.0
+        cash_usdt = 0.0
+
+        for item in account.get("balances", []):
+            asset = str(item.get("asset", "")).upper()
+            free = float(item.get("free", 0.0) or 0.0)
+            locked = float(item.get("locked", 0.0) or 0.0)
+            quantity = free + locked
+            if not asset or quantity <= 0:
+                continue
+
+            price_usdt = self._price_in_usdt(asset, price_map)
+            value_usdt = quantity * price_usdt
+            total_usdt += value_usdt
+            available_usdt += free * price_usdt
+            if asset in self._STABLECOINS:
+                cash_usdt += free * price_usdt
+            else:
+                invested_usdt += value_usdt
+
+            if price_usdt <= 0:
+                unpriced_assets.append({"asset": asset, "quantity": quantity})
+
+            balances[asset] = {
+                "free": free,
+                "locked": locked,
+                "total": quantity,
+                "price_usdt": price_usdt,
+                "value_usdt": value_usdt,
+            }
+
+        return {
+            "success": True,
+            "data": {
+                "balances": balances,
+                "unpriced_assets": unpriced_assets,
+                "total_usdt": round(total_usdt, 8),
+                "available_usdt": round(available_usdt, 8),
+                "cash_usdt": round(cash_usdt, 8),
+                "invested_usdt": round(invested_usdt, 8),
+            },
+        }
+
+    def get_trade_history(self, symbol: str, limit: int = 1000) -> dict[str, Any]:
+        """Consulta execuções (fills) da conta e agrupa por ordem.
+
+        Cada item retornado representa uma ordem preenchida, com quantidade,
+        preço médio e taxa total convertida para o ativo de cotação.
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+
+        try:
+            fills = self._signed_request(
+                self.client.get_my_trades, symbol=symbol, limit=limit
+            )
+        except Exception as exc:
+            return self._error_result(exc, "consultar histórico de ordens")
+
+        if not isinstance(fills, list):
+            return {"success": False, "message": "Resposta inesperada da Binance."}
+
+        base_asset = symbol[:-4] if symbol.upper().endswith("USDT") else symbol
+        quote_asset = "USDT"
+        orders: dict[str, dict[str, Any]] = {}
+        try:
+            for fill in fills:
+                order_id = str(fill.get("orderId") or fill.get("id") or "")
+                if not order_id:
+                    continue
+                price = float(fill.get("price", 0) or 0)
+                quantity = float(fill.get("qty", 0) or 0)
+                quote_qty = float(fill.get("quoteQty", 0) or 0)
+                commission = float(fill.get("commission", 0) or 0)
+                commission_asset = str(fill.get("commissionAsset", ""))
+                timestamp = int(fill.get("time", 0) or 0)
+
+                fee_quote = 0.0
+                if commission_asset == quote_asset:
+                    fee_quote = commission
+                elif commission_asset == base_asset:
+                    fee_quote = commission * price
+
+                order = orders.get(order_id)
+                if order is None:
+                    order = {
+                        "order_id": order_id,
+                        "symbol": symbol.upper(),
+                        "side": "buy" if fill.get("isBuyer") else "sell",
+                        "quantity": 0.0,
+                        "quote_qty": 0.0,
+                        "fee_quote": 0.0,
+                        "time": timestamp,
+                        "is_maker": bool(fill.get("isMaker", False)),
+                    }
+                    orders[order_id] = order
+
+                order["quantity"] += quantity
+                order["quote_qty"] += quote_qty
+                order["fee_quote"] += fee_quote
+                order["time"] = max(order["time"], timestamp)
+        except (TypeError, ValueError) as exc:
+            return self._error_result(exc, "interpretar histórico de ordens")
+
+        result = []
+        for order in orders.values():
+            if order["quantity"] <= 0:
+                continue
+            order["price"] = order["quote_qty"] / order["quantity"]
+            result.append(order)
+        result.sort(key=lambda item: item["time"])
+        return {"success": True, "data": result}
 
     def get_symbol_filters(self, symbol: str = "BTCUSDT") -> dict[str, Any]:
         """Retorna step size, quantidade mínima e notional mínimo do par."""

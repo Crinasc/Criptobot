@@ -2,6 +2,13 @@
 
 from datetime import datetime, timedelta, timezone
 
+from cryptobot_lab.account_analytics import (
+    holdings_from_snapshot,
+    prices_from_snapshot,
+    realized_pnl_map,
+    unrealized_pnl_map,
+)
+from cryptobot_lab.auto_sync import preferred_snapshot
 from cryptobot_lab.database import Database
 
 
@@ -31,40 +38,141 @@ def parse_time(value: str) -> datetime:
     return parsed
 
 
-def _trade_realized_pnl(trade, position) -> float:
-    """P&L realizado de um trade de fechamento (long ou short)."""
+def _trade_realized_pnl(
+    trade,
+    position,
+    entry_fee_total: float = 0.0,
+    entry_qty_total: float = 0.0,
+) -> float:
+    """P&L realizado de um trade de fechamento (long ou short), já com taxas."""
     if trade.is_entry:
         return 0.0
     avg_entry = position.avg_entry_price if position else trade.price
     pos_side = position.side if position else ("long" if trade.side == "sell" else "short")
     if pos_side == "short":
-        return (avg_entry - trade.price) * trade.quantity - trade.fee
-    return (trade.price - avg_entry) * trade.quantity - trade.fee
+        gross = (avg_entry - trade.price) * trade.quantity
+    else:
+        gross = (trade.price - avg_entry) * trade.quantity
+    entry_fee_share = 0.0
+    if entry_qty_total > 0:
+        entry_fee_share = entry_fee_total * min(1.0, trade.quantity / entry_qty_total)
+    return gross - trade.fee - entry_fee_share
 
 
-def load_transaction_rows(database: Database, limit: int = 500) -> list[dict]:
+def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, float]]:
+    """Taxa e quantidade de entrada acumuladas por posição."""
+    fees: dict[int, float] = {}
+    quantities: dict[int, float] = {}
+    for trade in database.get_all_trades(limit=10000):
+        if not trade.is_entry or trade.position_id <= 0:
+            continue
+        fees[trade.position_id] = fees.get(trade.position_id, 0.0) + float(trade.fee)
+        quantities[trade.position_id] = (
+            quantities.get(trade.position_id, 0.0) + float(trade.quantity)
+        )
+    return fees, quantities
+
+
+def load_transaction_rows(
+    database: Database,
+    limit: int = 500,
+    pnl_map: dict[str, float] | None = None,
+) -> list[dict]:
     """Converte os trades reais do banco em linhas da tabela de transações."""
     positions = {position.id: position for position in database.get_all_positions()}
+    trades = database.get_all_trades(limit=limit)
+    entry_fees, entry_quantities = _entry_fee_totals(database)
+
+    upnl_map: dict[str, float] = {}
+    all_prices: dict[str, float] = {}
+    if pnl_map is None:
+        settings = database.load_settings()
+        snapshot = preferred_snapshot(settings, database=database)
+        pnl_map = {}
+        snapshots = {}
+        if snapshot:
+            snapshots[str(snapshot.get("environment", ""))] = snapshot
+        # Carrega snapshots em cache para cobrir os dois ambientes.
+        try:
+            from cryptobot_lab.auto_sync import load_sync_cache
+            for env_name, snap in (load_sync_cache(database).get("binance_account_snapshots") or {}).items():
+                if isinstance(snap, dict):
+                    snapshots[str(env_name)] = snap
+        except Exception:
+            pass
+        if snapshots:
+            for env_name, snap in snapshots.items():
+                holdings = holdings_from_snapshot(snap)
+                prices = prices_from_snapshot(snap)
+                all_prices.update(prices)
+                pnl_map.update(
+                    realized_pnl_map(trades, environment=env_name, holdings=holdings)
+                )
+                upnl_map.update(
+                    unrealized_pnl_map(
+                        trades,
+                        prices=prices,
+                        environment=env_name,
+                        holdings=holdings,
+                    )
+                )
+        else:
+            pnl_map = realized_pnl_map(trades)
+
     rows: list[dict] = []
 
-    for trade in database.get_all_trades(limit=limit):
+    for trade in trades:
         position = positions.get(trade.position_id)
         is_open = bool(position and position.status == "open")
         avg_entry = position.avg_entry_price if position else trade.price
         current_price = position.current_price if is_open and position else trade.price
         pos_side = position.side if position else ("long" if trade.side == "buy" else "short")
 
-        if trade.is_entry:
+        # Ordens importadas da Binance não têm posição local.
+        is_exchange_order = bool(trade.exchange_order_id) and position is None
+
+        pnl_known = True
+        if is_exchange_order:
+            entry_value = trade.price
+            current_or_exit = trade.price
+            key = trade.exchange_order_id or f"id:{trade.id}"
+            if trade.side == "sell":
+                pnl = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+            else:
+                realized_part = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                unrealized_part = float(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                has_realized = key in pnl_map or f"id:{trade.id}" in pnl_map
+                has_unrealized = key in upnl_map or f"id:{trade.id}" in upnl_map
+                if has_realized or has_unrealized:
+                    pnl = realized_part + unrealized_part
+                    if has_unrealized:
+                        current_or_exit = float(all_prices.get(str(trade.symbol).upper(), trade.price) or trade.price)
+                else:
+                    pnl = 0.0
+                    pnl_known = False
+        elif trade.is_entry:
             entry_value = trade.price
             current_or_exit = current_price
-            pnl = 0.0
+            if is_open and current_price:
+                if pos_side == "short":
+                    pnl = (trade.price - current_price) * trade.quantity - trade.fee
+                else:
+                    pnl = (current_price - trade.price) * trade.quantity - trade.fee
+            else:
+                pnl = 0.0
         else:
             entry_value = avg_entry
             current_or_exit = trade.price
-            pnl = _trade_realized_pnl(trade, position)
+            pnl = _trade_realized_pnl(
+                trade,
+                position,
+                entry_fees.get(trade.position_id, 0.0),
+                entry_quantities.get(trade.position_id, 0.0),
+            )
 
         executed = parse_time(trade.executed_at)
         local = executed.astimezone()
+        total_usdt = trade.price * trade.quantity
 
         rows.append(
             {
@@ -72,12 +180,17 @@ def load_transaction_rows(database: Database, limit: int = 500) -> list[dict]:
                 "date": local.strftime("%d/%m/%Y"),
                 "pair": format_pair(trade.symbol),
                 "side": trade.side,
+                "price": format_price(trade.price),
                 "entry": format_price(entry_value),
                 "current_or_exit": format_price(current_or_exit),
                 "quantity": format_quantity(trade.quantity, trade.symbol),
+                "total_usdt": format_price(total_usdt),
+                "fee": format_price(trade.fee),
                 "pnl": pnl,
                 "status": "active" if is_open else "closed",
                 "position_side": pos_side,
+                "is_imported": is_exchange_order,
+                "pnl_known": pnl_known,
                 "_timestamp": executed,
             }
         )
@@ -89,19 +202,27 @@ def realized_pnl_today(database: Database, limit: int = 500) -> float:
     """P&L realizado hoje (trades de fechamento no dia local)."""
     today = datetime.now().astimezone().date()
     positions = {position.id: position for position in database.get_all_positions()}
+    entry_fees, entry_quantities = _entry_fee_totals(database)
     total = 0.0
     for trade in database.get_all_trades(limit=limit):
-        if trade.is_entry:
+        if trade.is_entry or trade.position_id <= 0:
+            # Entradas e ordens importadas da Binance (sem posição local).
             continue
         if parse_time(trade.executed_at).astimezone().date() != today:
             continue
-        total += _trade_realized_pnl(trade, positions.get(trade.position_id))
+        total += _trade_realized_pnl(
+            trade,
+            positions.get(trade.position_id),
+            entry_fees.get(trade.position_id, 0.0),
+            entry_quantities.get(trade.position_id, 0.0),
+        )
     return round(total, 4)
 
 
 def realized_pnl_series(database: Database, limit: int = 500) -> list[dict]:
     """Série temporal do P&L realizado acumulado (trades de fechamento)."""
     positions = {position.id: position for position in database.get_all_positions()}
+    entry_fees, entry_quantities = _entry_fee_totals(database)
     trades = sorted(
         database.get_all_trades(limit=limit),
         key=lambda trade: parse_time(trade.executed_at),
@@ -110,9 +231,14 @@ def realized_pnl_series(database: Database, limit: int = 500) -> list[dict]:
     points: list[dict] = []
     cumulative = 0.0
     for trade in trades:
-        if trade.is_entry:
+        if trade.is_entry or trade.position_id <= 0:
             continue
-        cumulative += _trade_realized_pnl(trade, positions.get(trade.position_id))
+        cumulative += _trade_realized_pnl(
+            trade,
+            positions.get(trade.position_id),
+            entry_fees.get(trade.position_id, 0.0),
+            entry_quantities.get(trade.position_id, 0.0),
+        )
         points.append(
             {
                 "time": parse_time(trade.executed_at),

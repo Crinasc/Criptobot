@@ -7,6 +7,7 @@ from datetime import datetime
 import streamlit as st
 
 from cryptobot_lab.database import Database
+from cryptobot_lab.auto_sync import start_auto_sync
 from cryptobot_lab.engine_manager import ensure_engine_running
 from cryptobot_lab.logging_setup import configure_logging
 from cryptobot_lab.pages import dashboard, history, settings, strategies, transactions
@@ -83,6 +84,9 @@ def main() -> None:
 
         # Bot mestre: usa settings.bot_enabled persistido no banco
         bot_active = settings_obj.bot_enabled
+
+        # A Binance é atualizada em segundo plano. A página nunca espera isso.
+        start_auto_sync(db)
 
         # Handle bot toggle from header_bar
         if st.session_state.get("bot_toggled") is not None:

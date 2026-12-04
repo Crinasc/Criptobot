@@ -32,13 +32,38 @@ Para encerrar, pressione **Ctrl+C** no terminal.
 O motor de negociação roda junto com a aplicação e fica sincronizado com a tela de **Estratégias**:
 
 - **Ativar** uma estratégia: o motor começa a operar imediatamente (busca o histórico, aquece os indicadores e avalia o último candle fechado).
-- **Desativar** uma estratégia: o motor para de abrir novas entradas naquele instante. Se existir uma posição aberta, ela continua protegida por stop/trailing até fechar.
+- **Desativar** uma estratégia: o motor para de abrir novas entradas naquele instante. Se existir uma posição aberta, ela continua protegida por stop/trailing até fechar (se a estratégia tiver sido excluída do código, o stop fixo continua valendo, mas sem trailing).
+- **Excluir** uma estratégia é definitivo: ela não é recriada no próximo start. Posições abertas dela continuam com o stop gravado.
 - **Modo de execução** (em *Configurações*):
   - **Simulado**: opera só na carteira local do app, sem enviar ordens.
   - **Binance Demo**: envia ordens `MARKET` reais para a conta Demo. Os preenchimentos viram posições/trades no app e o saldo usado no dimensionamento é o saldo livre da conta Demo. As operações aparecem em `demo.binance.com` em **Ordens → Histórico de Ordens**.
-- Cada entrada é limitada a **20% do patrimônio** (`max_position_pct`), além do risco por operação (`risk_per_trade_pct`).
+- **Bot mestre** (em *Configurações*): mesmo com estratégias ativas, o motor não abre novas entradas enquanto o robô estiver desligado. Posições já abertas continuam protegidas por stop/trailing.
+- Cada entrada é limitada a **15% do patrimônio** (`max_position_pct`, configurável por estratégia), além do risco por operação (`risk_per_trade_pct`).
+- Toda entrada exige **stop loss**. O motor verifica o stop a cada 10 segundos e também no `low/high` de cada candle fechado.
+- Em **Configurações** existem dois reinícios: **Reiniciar motor** (relê o banco, sem recarregar código) e **Reiniciar aplicação** (derruba e sobe o processo; é o que aplica alteração de código).
 
-O motor inicia no primeiro acesso a `http://localhost:8501` e continua rodando enquanto o processo do `start.py` estiver ativo.
+O motor inicia no primeiro acesso a `http://localhost:8501` e continua rodando enquanto o processo do `start.py` estiver ativo. Enquanto a aplicação estiver fechada, o stop local não é executado.
+
+## Histórico de transações
+
+A página **Transações** mostra:
+
+- as operações executadas pelo próprio motor (modo simulado ou Demo);
+- as ordens **já executadas na sua conta Binance**, incluindo as feitas manualmente ou fora do app.
+
+## Sincronização automática (histórico e saldo)
+
+Tudo vem da conta, sem passos manuais:
+
+- A atualização roda **em segundo plano**, sem aviso e sem travar a tela. Atualizar o navegador ou trocar de página só lê o último saldo já salvo.
+- O **saldo** é atualizado a cada 15 segundos e o **histórico** a cada 2 minutos.
+- A Visão geral e as Transações se atualizam sozinhas a cada 15 segundos.
+- O botão **Sincronizar** apenas pede uma atualização em segundo plano; não bloqueia a página.
+- A chave de deduplicação é o `orderId` da Binance (prefixado com `demo:`/`testnet:`), então cada ordem é gravada uma única vez.
+
+O dashboard usa o saldo real da conta (não mais a carteira simulada de 10.000 USDT) e calcula o resultado a partir das ordens executadas (FIFO por par). Se a conta ativa estiver vazia, ele mostra a conta conectada com patrimônio, para nunca abrir sem informação.
+
+Para importar, a conta precisa de chaves com permissão de **Leitura**. As ordens importadas aparecem com a estratégia **Binance (importadas)** na página **Histórico**.
 
 Também existe um modo standalone (para rodar sem a interface). **Não rode os dois ao mesmo tempo** para a mesma base, pois ambos operariam a mesma estratégia:
 

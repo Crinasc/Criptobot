@@ -21,9 +21,15 @@ def history(database: Database) -> None:
     with st.container(border=True):
         filter_col, limit_col, refresh_col = st.columns([1.8, 1, 0.8], vertical_alignment="bottom")
         with filter_col:
+            strategy_options = ["Todas", "binance"] + [
+                strategy.id for strategy in database.load_strategies()
+            ]
             strategy_filter = st.selectbox(
                 "Estratégia",
-                options=["Todas"] + [strategy.id for strategy in database.load_strategies()],
+                options=strategy_options,
+                format_func=lambda value: (
+                    "Binance (importadas)" if value == "binance" else value
+                ),
             )
         with limit_col:
             limit = st.number_input("Limite", min_value=10, max_value=500, value=50, step=10)

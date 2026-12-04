@@ -14,10 +14,10 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.database import Database, Position, Settings
 from cryptobot_lab.engine import ExecutionEngine
 from cryptobot_lab.indicators import Candle
-from cryptobot_lab.strategy import EMATrendStrategy, SignalType
+from cryptobot_lab.strategy import SignalType, StrategyBase, build_strategy
 
 
 class BackgroundEngine:
@@ -38,7 +38,7 @@ class BackgroundEngine:
         self,
         database: Database,
         settings: Settings,
-        poll_interval_seconds: int = 30,  # Verifica preço a cada 30s
+        poll_interval_seconds: int = 10,  # Verifica preço a cada 10s
         candle_interval_seconds: int = 300,  # 5 minutos
         on_status_change: Optional[Callable[[dict], None]] = None,
     ):
@@ -58,7 +58,7 @@ class BackgroundEngine:
         self.engine = ExecutionEngine(self.db)
 
         # Estratégias
-        self.strategies: dict[str, EMATrendStrategy] = {}
+        self.strategies: dict[str, StrategyBase] = {}
         # Último candle já processado por estratégia (evita processar 2x)
         self._strategy_last_ts: dict[str, int] = {}
 
@@ -68,6 +68,13 @@ class BackgroundEngine:
         self.last_candle_time = 0  # timestamp (ms) do último candle fechado processado
         self.last_price_update = 0
         self.current_price = 0.0
+        self.current_prices: dict[str, float] = {}
+        # Último candle processado por símbolo/timeframe (evita processar 2x)
+        self._last_candle_time_by_stream: dict[tuple[str, str], int] = {}
+        # Posições sem stop são avisadas uma vez no log (nunca devem existir).
+        self._missing_stop_warned: set[int] = set()
+        # Estratégias do banco sem código correspondente (avisar só uma vez).
+        self._unknown_strategies_warned: set[str] = set()
         # Última vez que a carteira local foi espelhada da conta Demo.
         self._last_wallet_sync = 0.0
 
@@ -85,7 +92,6 @@ class BackgroundEngine:
             # Cliente sem autenticação para dados públicos
             from binance.client import Client
 
-            requests_params = {"timeout": 15}
             self.market_client = Client(None, None, {"timeout": 15})
             # python-binance usa requests internamente; garantimos timeout padrão.
             if hasattr(self.market_client, "session"):
@@ -109,23 +115,31 @@ class BackgroundEngine:
         """
         Reconcilia as estratégias do motor com o banco.
 
-        - Ativada: cria (se preciso) e libera novas entradas.
+        - Ativada e robô ligado: cria (se preciso) e libera novas entradas.
+        - Ativada e robô desligado: mantém indicadores quentes, sem entradas.
         - Desativada com posição aberta: mantém gestão, bloqueia novas entradas.
         - Desativada sem posição: remove do motor.
         """
         with self._lock:
+            try:
+                bot_enabled = self.db.load_settings().bot_enabled
+            except Exception:
+                bot_enabled = True
             configs = {config.id: config for config in self.db.load_strategies()}
 
             for strategy_id, config in configs.items():
                 existing = self.strategies.get(strategy_id)
+                allow_entries = config.enabled and bot_enabled
 
                 if config.enabled:
                     if existing is None:
-                        existing = self._create_strategy(config)
+                        existing = self._create_strategy(
+                            config, entries_enabled=allow_entries
+                        )
                         if existing is None:
                             continue
                         self.strategies[strategy_id] = existing
-                    existing.entries_enabled = True
+                    existing.entries_enabled = allow_entries
                     continue
 
                 # Estratégia desativada.
@@ -141,7 +155,7 @@ class BackgroundEngine:
 
                 # Posição aberta: continua protegida, mas sem novas entradas.
                 if existing is None:
-                    existing = self._create_strategy(config)
+                    existing = self._create_strategy(config, entries_enabled=False)
                     if existing is None:
                         continue
                     self.strategies[strategy_id] = existing
@@ -160,13 +174,18 @@ class BackgroundEngine:
                     self.strategies.pop(strategy_id, None)
                     self._strategy_last_ts.pop(strategy_id, None)
 
-    def _create_strategy(self, config):
+    def _create_strategy(self, config, entries_enabled: bool = True):
         """Cria uma estratégia, aquece os indicadores e avalia o último candle."""
         strategy = self._build_strategy(config)
         if strategy is None:
-            self.logger.warning(f"Estratégia desconhecida: {config.id}")
+            if config.id not in self._unknown_strategies_warned:
+                self._unknown_strategies_warned.add(config.id)
+                self.logger.warning(
+                    f"Estratégia {config.id} existe no banco, mas não tem código "
+                    "correspondente. Posições abertas dela continuam protegidas pelo stop."
+                )
             return None
-        strategy.entries_enabled = config.enabled
+        strategy.entries_enabled = entries_enabled
 
         last_closed = self._warm_up(strategy)
         if last_closed is not None:
@@ -186,23 +205,13 @@ class BackgroundEngine:
         return strategy
 
     def _build_strategy(self, config):
-        if config.id == "ema_trend":
-            return EMATrendStrategy(self.db, self.engine)
         try:
-            from cryptobot_lab.strategy import (
-                EMAShortStrategy,
-                ExhaustionReversalStrategy,
-            )
-
-            if config.id == "exhaustion_reversal":
-                return ExhaustionReversalStrategy(self.db, self.engine)
-            if config.id == "ema_short":
-                return EMAShortStrategy(self.db, self.engine)
+            return build_strategy(config.id, self.db, self.engine)
         except Exception as exc:
             self.logger.warning(f"Falha ao carregar estratégia {config.id}: {exc}")
-        return None
+            return None
 
-    def _warm_up(self, strategy: EMATrendStrategy) -> Optional[Candle]:
+    def _warm_up(self, strategy) -> Optional[Candle]:
         """
         Alimenta os indicadores com candles históricos para que a estratégia
         possa operar imediatamente (sem esperar ~50 candles de aquecimento).
@@ -316,80 +325,204 @@ class BackgroundEngine:
             self._wake_event.clear()
 
     # ==================== MERCADO ====================
+    def _tracked_symbols(self) -> list[str]:
+        """Símbolos que precisam de preço: estratégias carregadas e posições abertas."""
+        symbols = {strategy.symbol for strategy in self.strategies.values()}
+        symbols.update(
+            position.symbol
+            for position in self.db.get_all_positions()
+            if position.status == "open"
+        )
+        return sorted(symbols) or ["BTCUSDT"]
+
     def _update_current_price(self):
-        """Atualiza preço atual do BTC/USDT via API pública."""
+        """Atualiza o preço de cada símbolo acompanhado via API pública."""
         if not self.market_client:
             return
 
-        try:
-            ticker = self.market_client.get_symbol_ticker(symbol="BTCUSDT")
-            price = float(ticker["price"])
+        prices: dict[str, float] = {}
+        for symbol in self._tracked_symbols():
+            try:
+                ticker = self.market_client.get_symbol_ticker(symbol=symbol)
+                prices[symbol] = float(ticker["price"])
+            except Exception as e:
+                self.logger.warning(f"Falha ao atualizar preço de {symbol}: {e}")
+
+        if not prices:
+            return
+
+        with self._lock:
+            self.current_prices.update(prices)
+            self.current_price = prices.get("BTCUSDT") or next(iter(prices.values()))
+            self.last_price_update = time.time()
 
             # No modo Demo, espelha o saldo real da conta a cada ~5 min.
             if time.time() - self._last_wallet_sync > 300:
-                if self.engine.sync_wallet_from_demo(price) is not None:
+                if self.engine.sync_wallet_from_demo(self.current_price) is not None:
                     self._last_wallet_sync = time.time()
 
-            with self._lock:
-                self.current_price = price
-                self.last_price_update = time.time()
+            # Atualiza preço nas posições abertas (inclusive de estratégias desativadas).
+            for position in self._open_positions():
+                price = prices.get(position.symbol)
+                if price is None:
+                    continue
+                self.engine.update_position_price(position.strategy_id, price)
 
-                # Atualiza preço nas posições abertas (inclusive desativadas)
-                for strategy in list(self.strategies.values()):
-                    if not strategy.position:
-                        continue
-                    try:
-                        strategy.engine.update_position_price(strategy.strategy_id, price)
-                        signal = strategy.on_price_update(price)
-                        if signal.type == SignalType.CLOSE:
-                            self.logger.info(
-                                f"Stop loss atingido em tempo real: {signal.reason}"
-                            )
-                    except Exception as e:
-                        self.logger.warning(f"Falha ao atualizar posição: {e}")
+            # Stop é a última linha de defesa: roda a cada polling de preço,
+            # inclusive entre candles.
+            self._enforce_protective_stops(prices)
 
-        except Exception as e:
-            self.logger.warning(f"Falha ao atualizar preço: {e}")
+    def _open_positions(self) -> list[Position]:
+        try:
+            return [
+                position
+                for position in self.db.get_all_positions()
+                if position.status == "open"
+            ]
+        except Exception as exc:
+            self.logger.warning(f"Falha ao ler posições abertas: {exc}")
+            return []
 
-    def _fetch_closed_candle(self) -> Optional[Candle]:
-        """Busca o último candle de 5m já fechado da Binance."""
+    def _enforce_protective_stops(self, prices: dict[str, float]) -> None:
+        """Fecha no mercado qualquer posição cujo stop já foi atingido."""
+        for position in self._open_positions():
+            if position.stop_price <= 0:
+                if position.id not in self._missing_stop_warned:
+                    self._missing_stop_warned.add(position.id)
+                    self.logger.error(
+                        f"Posição #{position.id} ({position.strategy_id}) está sem stop. "
+                        "Ela não será aberta novamente nesse estado; feche manualmente."
+                    )
+                continue
+            price = prices.get(position.symbol)
+            if price is None:
+                continue
+            hit = (
+                price <= position.stop_price
+                if position.side == "long"
+                else price >= position.stop_price
+            )
+            if hit:
+                self._close_at_stop(position, price, "stop em tempo real")
+
+    def _enforce_candle_stops(self, candle: Candle, symbol: str) -> None:
+        """Executa stops tocados dentro do candle, mesmo que o polling não veja.
+
+        O preço de execução é o stop; se o candle abrir além dele (gap), usa a
+        abertura, que é o preço realista de uma ordem stop-market.
+        """
+        for position in self._open_positions():
+            if position.symbol != symbol or position.stop_price <= 0:
+                continue
+            # Não aplica retroativamente um stop que a própria estratégia acabou
+            # de mover com base neste candle (caso de warm-up no restart).
+            if (
+                position.strategy_id in self.strategies
+                and candle.timestamp
+                <= self._strategy_last_ts.get(position.strategy_id, 0)
+            ):
+                continue
+            hit = (
+                candle.low <= position.stop_price
+                if position.side == "long"
+                else candle.high >= position.stop_price
+            )
+            if not hit:
+                continue
+            fill = position.stop_price
+            if position.side == "long" and candle.open < fill:
+                fill = candle.open
+            elif position.side == "short" and candle.open > fill:
+                fill = candle.open
+            self._close_at_stop(position, fill, "stop no candle")
+
+    def _close_at_stop(self, position: Position, price: float, reason: str) -> None:
+        try:
+            if position.side == "long":
+                result = self.engine.execute_sell(
+                    position.strategy_id,
+                    position.symbol,
+                    price,
+                    close_position=True,
+                )
+            else:
+                result = self.engine.execute_buy(
+                    position.strategy_id,
+                    position.symbol,
+                    price,
+                    quantity=position.quantity,
+                )
+        except Exception as exc:
+            self.logger.exception(f"Falha ao executar stop da posição #{position.id}: {exc}")
+            return
+
+        if result.success:
+            self.logger.info(
+                f"Posição #{position.id} encerrada ({reason}) @ {price}: {result.message}"
+            )
+            self._missing_stop_warned.discard(position.id)
+            strategy = self.strategies.get(position.strategy_id)
+            if strategy is not None:
+                strategy.position = None
+        else:
+            self.logger.error(
+                f"Stop da posição #{position.id} não executou: {result.message}"
+            )
+
+    def _fetch_closed_candle(
+        self, symbol: str = "BTCUSDT", timeframe: str = "5m"
+    ) -> Optional[Candle]:
+        """Busca o último candle já fechado do símbolo/timeframe."""
         if not self.market_client:
             return None
 
         try:
             klines = self.market_client.get_klines(
-                symbol="BTCUSDT",
-                interval="5m",
+                symbol=symbol,
+                interval=timeframe,
                 limit=2,
             )
             if len(klines) >= 2:
                 # O penúltimo é o candle fechado (o último ainda está formando)
                 return self._candle_from_kline(klines[-2])
         except Exception as e:
-            self.logger.warning(f"Falha ao buscar candle: {e}")
+            self.logger.warning(f"Falha ao buscar candle de {symbol} {timeframe}: {e}")
 
         return None
 
     def _check_and_process_candle(self):
-        """Verifica se há um candle fechado novo e processa."""
-        candle = self._fetch_closed_candle()
-        if candle is None:
-            return
-        if candle.timestamp <= self.last_candle_time:
-            return
+        """Verifica se há candle fechado novo em cada símbolo/timeframe ativo."""
+        streams = {
+            (strategy.symbol, strategy.timeframe)
+            for strategy in self.strategies.values()
+        }
+        for symbol, timeframe in sorted(streams):
+            candle = self._fetch_closed_candle(symbol, timeframe)
+            if candle is None:
+                continue
+            key = (symbol, timeframe)
+            if candle.timestamp <= self._last_candle_time_by_stream.get(key, 0):
+                continue
 
-        self.last_candle_time = candle.timestamp
-        self._process_candle(candle)
+            self._last_candle_time_by_stream[key] = candle.timestamp
+            self.last_candle_time = max(self.last_candle_time, candle.timestamp)
+            self._process_candle(candle, symbol, timeframe)
 
-    def _process_candle(self, candle: Candle):
-        """Processa candle fechado em todas as estratégias do motor."""
+    def _process_candle(
+        self, candle: Candle, symbol: str = "BTCUSDT", timeframe: str = "5m"
+    ):
+        """Processa candle fechado: stops primeiro, depois as estratégias do par."""
         self.logger.debug(
-            f"Processando candle: {candle.close} @ "
+            f"Processando candle {symbol} {timeframe}: {candle.close} @ "
             f"{datetime.fromtimestamp(candle.timestamp / 1000)}"
         )
 
         with self._lock:
+            self._enforce_candle_stops(candle, symbol)
+
             for strategy_id, strategy in list(self.strategies.items()):
+                if strategy.symbol != symbol or strategy.timeframe != timeframe:
+                    continue
                 # Já processou este candle (ex.: avaliação inicial ao ativar)?
                 if candle.timestamp <= self._strategy_last_ts.get(strategy_id, 0):
                     continue
@@ -407,21 +540,25 @@ class BackgroundEngine:
                     )
 
     def _update_trailing_stops(self):
-        """Atualiza trailing stops em tempo real."""
-        if not self.current_price:
+        """Atualiza trailing stops em tempo real para posições abertas."""
+        if not self.current_prices:
             return
 
         with self._lock:
             for strategy in list(self.strategies.values()):
-                if strategy.position and strategy.profit_protection_active:
-                    try:
-                        signal = strategy.on_price_update(self.current_price)
-                        if signal.type == SignalType.UPDATE_STOP:
-                            self.logger.debug(
-                                f"Trailing stop atualizado: {signal.stop_price}"
-                            )
-                    except Exception as e:
-                        self.logger.warning(f"Erro ao atualizar trailing stop: {e}")
+                if not strategy.position:
+                    continue
+                price = self.current_prices.get(strategy.symbol)
+                if price is None:
+                    continue
+                try:
+                    signal = strategy.on_price_update(price)
+                    if signal.type == SignalType.UPDATE_STOP:
+                        self.logger.debug(
+                            f"Trailing stop atualizado: {signal.stop_price}"
+                        )
+                except Exception as e:
+                    self.logger.warning(f"Erro ao atualizar trailing stop: {e}")
 
     # ==================== STATUS ====================
     def _notify_status(self):
@@ -438,13 +575,12 @@ class BackgroundEngine:
         with self._lock:
             strategies_status = {}
             for sid, strategy in self.strategies.items():
-                status = strategy.get_status()
-                status["entries_enabled"] = getattr(strategy, "entries_enabled", True)
-                strategies_status[sid] = status
+                strategies_status[sid] = strategy.get_status()
 
             return {
                 "running": self.running,
                 "current_price": self.current_price,
+                "current_prices": dict(self.current_prices),
                 "last_price_update": self.last_price_update,
                 "last_candle_time": self.last_candle_time,
                 "strategies": strategies_status,
@@ -480,7 +616,7 @@ class BackgroundEngine:
             pass
 
 
-def run_background_engine(db_path: str, poll_interval: int = 30):
+def run_background_engine(db_path: str, poll_interval: int = 10):
     """
     Função principal para rodar o engine como processo standalone.
 
@@ -500,7 +636,7 @@ def run_background_engine(db_path: str, poll_interval: int = 30):
     db.initialize()
     settings = db.load_settings()
 
-    if not settings.binance_api_key:
+    if not settings.binance_api_key and not settings.binance_testnet_api_key:
         logger.error("Nenhuma chave API configurada. Configure na UI primeiro.")
         return
 
@@ -531,6 +667,6 @@ if __name__ == "__main__":
     from cryptobot_lab.paths import data_directory
 
     db_path = data_directory() / "cryptobot.sqlite3"
-    poll_interval = int(_sys.argv[1]) if len(_sys.argv) > 1 else 30
+    poll_interval = int(_sys.argv[1]) if len(_sys.argv) > 1 else 10
 
     run_background_engine(str(db_path), poll_interval)

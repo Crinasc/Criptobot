@@ -19,5 +19,5 @@ def configure_logging(directory: Path) -> logging.Logger:
     handler = RotatingFileHandler(target, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
-    logger.info("Logs locais inicializados; negociação real indisponível.")
+    logger.info("Logs locais inicializados.")
     return logger

@@ -528,22 +528,6 @@ def sidebar(current_page: str = "visao", theme: str = "light", active: bool = Tr
     )
 
 
-def sidebar_brand(title: str = "Nexbot", subtitle: str = "") -> None:
-    """Cabeçalho de marca da barra lateral (compatibilidade)."""
-    sub_html = f'<div class="bn-kv-label">{escape(subtitle)}</div>' if subtitle else ""
-    render_html(f'<div class="bn-brand" style="padding: 0 0 16px; border-bottom: 1px solid var(--bn-border);">{_icon("bot", 26)}<span>{escape(title)}</span>{sub_html}</div>')
-
-
-def sidebar_nav(active_page: str, on_navigate=None) -> None:
-    """Menu de navegação lateral (compatibilidade)."""
-    sidebar(active_page, "light", True)
-
-
-def sidebar_local_status(active: bool = True) -> None:
-    """Status de execução local na sidebar."""
-    render_html(f'<div class="bn-local-status"><span class="bn-local-dot"></span><span>{"Executando localmente" if active else "Processo parado"}</span></div>')
-
-
 def theme_options_block(theme: str = "light", page: str = "visao") -> None:
     """Seletor de tema claro/escuro exibido na tela de Configurações."""
     options = "".join(
@@ -674,13 +658,6 @@ def chart_container(title: str, unit: str, values: list[float], dates: list[str]
     )
 
 
-def period_tabs(active: str = "30D", tabs: list[str] = None) -> str:
-    """Abas de período (compatibilidade)."""
-    tabs = tabs or ["7D", "30D", "90D", "Tudo"]
-    btns = "".join(f'<span class="bn-period{" active" if tab == active else ""}">{escape(tab)}</span>' for tab in tabs)
-    return f'<div class="bn-periods">{btns}</div>'
-
-
 def transaction_table(transactions: list[dict]) -> None:
     """Tabela de transações no padrão do frame financeiro."""
     if not transactions:
@@ -694,20 +671,26 @@ def transaction_table(transactions: list[dict]) -> None:
         pnl = tx.get("pnl", 0)
         pnl_class = "positive" if pnl >= 0 else "negative"
         pnl_sign = "+" if pnl >= 0 else "−"
-        status = tx.get("status", "closed")
-        if status == "active":
-            status_html = '<span class="bn-badge">Em andamento</span>'
+        if tx.get("is_imported") and not tx.get("pnl_known"):
+            pnl_html = '<span class="muted">—</span>'
         else:
-            status_html = '<span class="muted">Encerrada</span>'
+            pnl_html = escape(f"{pnl_sign}{_brl_number(abs(pnl))}")
+        status = tx.get("status", "closed")
+        status_html = (
+            '<span class="bn-badge">Em andamento</span>'
+            if status == "active"
+            else '<span class="muted">Encerrada</span>'
+        )
         rows.append(
             f"""<tr>
                 <td class="num muted">{escape(str(tx.get("time", "")))}</td>
                 <td class="pair">{escape(str(tx.get("pair", "")))}</td>
                 <td>{escape(side_text)}</td>
-                <td class="num align-right">{escape(str(tx.get("entry", "")))}</td>
-                <td class="num align-right">{escape(str(tx.get("current_or_exit", "")))}</td>
+                <td class="num align-right">{escape(str(tx.get("price", tx.get("entry", ""))))}</td>
                 <td class="num align-right">{escape(str(tx.get("quantity", "")))}</td>
-                <td class="result {pnl_class} align-right">{escape(f"{pnl_sign}{_brl_number(abs(pnl))}")}</td>
+                <td class="num align-right">{escape(str(tx.get("total_usdt", "")))}</td>
+                <td class="num align-right muted">{escape(str(tx.get("fee", "")))}</td>
+                <td class="result {pnl_class} align-right">{pnl_html}</td>
                 <td class="status-cell">{status_html}</td>
             </tr>"""
         )
@@ -716,13 +699,17 @@ def transaction_table(transactions: list[dict]) -> None:
         f"""<div class="bn-table-scroll">
             <table class="bn-table">
                 <colgroup>
-                    <col style="width: 9.2%"><col style="width: 12.5%"><col style="width: 9.4%"><col style="width: 12.1%">
-                    <col style="width: 12.9%"><col style="width: 12.9%"><col style="width: 13.9%"><col style="width: 17.1%">
+                    <col style="width: 8%"><col style="width: 10%"><col style="width: 8%"><col style="width: 12%">
+                    <col style="width: 12%"><col style="width: 12%"><col style="width: 10%"><col style="width: 14%"><col style="width: 14%">
                 </colgroup>
                 <thead><tr>
-                    <th style="padding-left: 10px;">Horário</th><th>Par</th><th>Lado</th><th style="text-align: right;">Entrada</th>
-                    <th style="text-align: right;">Atual / Saída</th><th style="text-align: right;">Quantidade</th>
-                    <th style="text-align: right;">Resultado (USDT)</th><th class="status-cell">Status</th>
+                    <th style="padding-left: 10px;">Horário</th><th>Par</th><th>Lado</th>
+                    <th style="text-align: right;">Preço (USDT)</th>
+                    <th style="text-align: right;">Quantidade</th>
+                    <th style="text-align: right;">Total (USDT)</th>
+                    <th style="text-align: right;">Taxa</th>
+                    <th style="text-align: right;">Resultado (USDT)</th>
+                    <th class="status-cell">Status</th>
                 </tr></thead>
                 <tbody>{"".join(rows)}</tbody>
             </table>
@@ -753,6 +740,11 @@ def _transaction_table_markup(transactions: list[dict]) -> str:
         pnl = tx.get("pnl", 0)
         pnl_class = "positive" if pnl >= 0 else "negative"
         pnl_sign = "+" if pnl >= 0 else "−"
+        pnl_html = (
+            '<span class="muted">—</span>'
+            if tx.get("is_imported") and not tx.get("pnl_known")
+            else escape(f"{pnl_sign}{_brl_number(abs(pnl))}")
+        )
         status = tx.get("status", "closed")
         status_html = '<span class="bn-badge">Em andamento</span>' if status == "active" else '<span class="muted">Encerrada</span>'
         rows.append(
@@ -760,20 +752,25 @@ def _transaction_table_markup(transactions: list[dict]) -> str:
                 <td class="num muted">{escape(str(tx.get("time", "")))}</td>
                 <td class="pair">{escape(str(tx.get("pair", "")))}</td>
                 <td>{escape(side_text)}</td>
-                <td class="num align-right">{escape(str(tx.get("entry", "")))}</td>
-                <td class="num align-right">{escape(str(tx.get("current_or_exit", "")))}</td>
+                <td class="num align-right">{escape(str(tx.get("price", tx.get("entry", ""))))}</td>
                 <td class="num align-right">{escape(str(tx.get("quantity", "")))}</td>
-                <td class="result {pnl_class} align-right">{escape(f"{pnl_sign}{_brl_number(abs(pnl))}")}</td>
+                <td class="num align-right">{escape(str(tx.get("total_usdt", "")))}</td>
+                <td class="num align-right muted">{escape(str(tx.get("fee", "")))}</td>
+                <td class="result {pnl_class} align-right">{pnl_html}</td>
                 <td class="status-cell">{status_html}</td>
             </tr>"""
         )
     return f"""<div class="bn-table-scroll"><table class="bn-table"><colgroup>
-                <col style="width: 9.2%"><col style="width: 12.5%"><col style="width: 9.4%"><col style="width: 12.1%">
-                <col style="width: 12.9%"><col style="width: 12.9%"><col style="width: 13.9%"><col style="width: 17.1%">
+                <col style="width: 8%"><col style="width: 10%"><col style="width: 8%"><col style="width: 12%">
+                <col style="width: 12%"><col style="width: 12%"><col style="width: 10%"><col style="width: 14%"><col style="width: 14%">
             </colgroup><thead><tr>
-                <th style="padding-left: 10px;">Horário</th><th>Par</th><th>Lado</th><th style="text-align: right;">Entrada</th>
-                <th style="text-align: right;">Atual / Saída</th><th style="text-align: right;">Quantidade</th>
-                <th style="text-align: right;">Resultado (USDT)</th><th class="status-cell">Status</th>
+                <th style="padding-left: 10px;">Horário</th><th>Par</th><th>Lado</th>
+                <th style="text-align: right;">Preço (USDT)</th>
+                <th style="text-align: right;">Quantidade</th>
+                <th style="text-align: right;">Total (USDT)</th>
+                <th style="text-align: right;">Taxa</th>
+                <th style="text-align: right;">Resultado (USDT)</th>
+                <th class="status-cell">Status</th>
             </tr></thead><tbody>{"".join(rows)}</tbody></table></div>"""
 
 
@@ -783,13 +780,7 @@ def transactions_section_header(title: str = "Últimas transações", date_str: 
     render_html(f'<div class="bn-section"><span class="bn-section-title">{escape(title)}</span>{date_html}</div>')
 
 
-def history_link(text: str = "Ver histórico completo", count: int = 0, theme: str = "light") -> None:
-    """Link para histórico completo (compatibilidade)."""
-    count_html = f"{count} transações mais recentes" if count else ""
-    render_html(f'<div class="bn-card" style="padding: 12px 19px;"><div style="display:flex; align-items:center; justify-content:space-between; gap:16px;"><span class="bn-card-sub">{escape(count_html)}</span><a target="_self" class="bn-outline-button" href="{_href("transacoes", theme)}">{escape(text)}</a></div></div>')
-
-
-def footer(update_time: str = "", demo_note: str = "Layout demonstrativo — Dados simulados") -> None:
+def footer(update_time: str = "", demo_note: str = "Dados locais — Binance Demo/Testnet") -> None:
     """Rodapé global."""
     time_html = f"<span>Última atualização às {escape(update_time)}</span>" if update_time else ""
     render_html(f'<div class="bn-footer">{time_html}<span>{escape(demo_note)}</span></div>')
@@ -809,18 +800,6 @@ def feature_grid(items: list[dict]) -> None:
     render_html(f'<div class="bn-feature-grid">{"".join(cards)}</div>')
 
 
-def allocation_card(rows: list[dict], title: str = "Distribuição da carteira", subtitle: str = "Participação por ativo", tag: str = "USDT + BTC") -> None:
-    """Card com barras de participação dos ativos."""
-    if not rows:
-        return
-    bars = []
-    for row in rows:
-        percent = max(0.0, min(100.0, float(row.get("percent", 0.0))))
-        color = row.get("color", "var(--bn-blue)")
-        bars.append(f'<div class="bn-alloc-row"><div class="bn-alloc-head"><span class="bn-alloc-label">{escape(str(row.get("label", "")))}</span><span class="bn-alloc-value">{escape(str(row.get("value", "")))} • {percent:.1f}%</span></div><div class="bn-alloc-track"><div class="bn-alloc-fill" style="width:{percent:.2f}%;background:{escape(color)};"></div></div></div>')
-    render_html(f'<div class="bn-card"><div class="bn-card-head"><div><div class="bn-card-title">{escape(title)}</div><div class="bn-card-sub">{escape(subtitle)}</div></div><span class="bn-tag">{escape(tag)}</span></div><div style="padding: 0 19px 18px;">{"".join(bars)}</div></div>')
-
-
 def kv_card(title: str, subtitle: str, rows: list[tuple[str, str]], tag: str = "") -> None:
     """Card de detalhes em formato chave/valor."""
     if not rows:
@@ -830,7 +809,7 @@ def kv_card(title: str, subtitle: str, rows: list[tuple[str, str]], tag: str = "
     render_html(f'<div class="bn-card"><div class="bn-card-head"><div><div class="bn-card-title">{escape(title)}</div><div class="bn-card-sub">{escape(subtitle)}</div></div>{tag_html}</div><div style="padding: 0 19px 16px;">{body}</div></div>')
 
 
-def strategy_card(name: str, strategy_id: str, symbol: str, timeframe: str, enabled: bool, parameters: dict, on_toggle=None) -> None:
+def strategy_card(name: str, strategy_id: str, symbol: str, timeframe: str, enabled: bool, parameters: dict) -> None:
     """Card de estratégia."""
     status_class = "active" if enabled else ""
     status_label = "Ativa" if enabled else "Inativa"

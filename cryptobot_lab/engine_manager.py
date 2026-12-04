@@ -10,6 +10,7 @@ from typing import Optional
 
 from cryptobot_lab.background_engine import BackgroundEngine
 from cryptobot_lab.database import Database
+from cryptobot_lab.strategy import supported_strategy_ids
 
 
 _lock = threading.Lock()
@@ -21,8 +22,12 @@ def _key(database: Database) -> str:
 
 
 def _needs_engine(database: Database) -> bool:
-    """Motor necessário se há estratégia ativa ou posição aberta a gerenciar."""
-    if any(strategy.enabled for strategy in database.load_strategies()):
+    """Motor necessário se há estratégia ativa com código ou posição aberta."""
+    supported = set(supported_strategy_ids())
+    if any(
+        strategy.enabled and strategy.id in supported
+        for strategy in database.load_strategies()
+    ):
         return True
     return any(position.status == "open" for position in database.get_all_positions())
 
@@ -49,6 +54,13 @@ def ensure_engine_running(database: Database) -> Optional[BackgroundEngine]:
             _engines.pop(key, None)
             engine = None
 
+        # Nada para gerenciar (sem estratégia ativa e sem posição aberta):
+        # encerra o motor em vez de deixá-lo ocioso para sempre.
+        if engine is not None and not enabled:
+            engine.stop()
+            _engines.pop(key, None)
+            return None
+
         if engine is None:
             if not enabled:
                 return None
@@ -68,3 +80,15 @@ def running_engine(database: Database) -> Optional[BackgroundEngine]:
     if engine is not None and engine.running:
         return engine
     return None
+
+
+def restart_engine(database: Database) -> Optional[BackgroundEngine]:
+    """Para e reinicia o motor de trading."""
+    key = _key(database)
+    with _lock:
+        engine = _engines.get(key)
+        if engine is not None and engine.running:
+            engine.stop()
+        _engines.pop(key, None)
+    # O próximo ensure_engine_running vai recriar se necessário
+    return ensure_engine_running(database)

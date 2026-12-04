@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 from cryptobot_lab.database import Database, Settings, Position, Trade, SimulatedWallet
 from cryptobot_lab.indicators import Indicators, Candle, EMA, ATR
 from cryptobot_lab.engine import ExecutionEngine, SimulatedWalletManager, ExecutionResult
-from cryptobot_lab.strategy import EMATrendStrategy, Signal, SignalType
+from cryptobot_lab.strategy import EmaFlowStrategy, SupertrendSarStrategy, DonchianTurtleStrategy, Signal, SignalType
 from cryptobot_lab.cost_calculator import CostCalculator, CommissionInfo, BookTickerInfo, DepthInfo
 
 
@@ -135,6 +135,7 @@ class EngineTests(unittest.TestCase):
             symbol="BTCUSDT",
             price=50000.0,
             quantity=10.0,  # 500k USDT - mais que 100k
+            stop_price=49000.0,
         )
         self.assertFalse(result.success)
         self.assertIn("insuficiente", result.message.lower())
@@ -169,6 +170,25 @@ class EngineTests(unittest.TestCase):
         self.assertIsNotNone(position)
         self.assertAlmostEqual(position.quantity, 0.1)
     
+    def test_partial_closes_charge_entry_fee_once(self):
+        opened = self.engine.execute_buy(
+            "ema_trend", "BTCUSDT", 50000.0, 0.2, stop_price=49000.0
+        )
+        position_id = opened.position.id
+        self.engine.execute_sell("ema_trend", "BTCUSDT", 51000.0, quantity=0.1)
+        self.engine.execute_sell(
+            "ema_trend", "BTCUSDT", 51000.0, close_position=True
+        )
+
+        trades = self.db.get_trades_for_position(position_id)
+        entry_fee = sum(trade.fee for trade in trades if trade.is_entry)
+        exit_cost = sum(trade.total_cost for trade in trades if not trade.is_entry)
+        expected = (51000.0 - 50000.0) * 0.2 - exit_cost - entry_fee
+
+        position = self.db.get_position(position_id)
+        self.assertEqual(position.status, "closed")
+        self.assertAlmostEqual(position.realized_pnl, expected, places=4)
+
     def test_update_position_price(self):
         self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         
@@ -228,7 +248,7 @@ class StrategyTests(unittest.TestCase):
         )
         cost_calculator = CostCalculator(commission, book_ticker, depth)
         self.engine = ExecutionEngine(self.db, cost_calculator_factory=lambda: cost_calculator)
-        self.strategy = EMATrendStrategy(self.db, self.engine)
+        self.strategy = EmaFlowStrategy(self.db, self.engine)
         
         # Aumenta capital
         wallet = self.db.load_wallet()
@@ -236,17 +256,15 @@ class StrategyTests(unittest.TestCase):
             from cryptobot_lab.engine import SimulatedWalletManager
             SimulatedWalletManager(self.db).set_initial_capital(100000.0)
         
-        # Pré-carrega candles para inicializar indicadores (50 candles para EMA 50)
+        # Pré-carrega candles para inicializar indicadores (ema_fast=9, ema_slow=21)
         self._load_initial_candles()
     
     def _load_initial_candles(self):
         """Carrega candles iniciais para construir EMAs - tendência de alta."""
         base_price = 50000
-        # O warm-up serve só para os indicadores; não deve abrir posição.
         self.strategy.entries_enabled = False
         try:
             for i in range(60):
-                # Tendência de alta suave
                 close = base_price + i * 10
                 candle = Candle(
                     timestamp=1000000 + i * 300,
@@ -256,22 +274,18 @@ class StrategyTests(unittest.TestCase):
         finally:
             self.strategy.entries_enabled = True
 
-        # Verifica que indicadores estão prontos
         self.assertTrue(self.strategy.indicators.is_ready())
     
     def tearDown(self):
         self.temp_dir.cleanup()
     
     def test_strategy_initialization(self):
-        self.assertEqual(self.strategy.strategy_id, "ema_trend")
-        self.assertEqual(self.strategy.ema_fast_period, 20)
-        self.assertEqual(self.strategy.ema_slow_period, 50)
-        self.assertEqual(self.strategy.atr_period, 14)
-        self.assertFalse(self.strategy.profit_protection_active)
+        self.assertEqual(self.strategy.strategy_id, "ema_flow")
+        self.assertEqual(self.strategy.symbol, "BTCUSDT")
+        self.assertTrue(self.strategy.entries_enabled)
+        self.assertIsNone(self.strategy.position)
     
-    def test_entry_conditions_not_met_ema_order(self):
-        # Candle onde EMA 20 < EMA 50 (tendência de baixa)
-        # Cria nova estratégia para este teste
+    def test_entry_conditions_not_met(self):
         import tempfile
         from pathlib import Path
         temp_dir = tempfile.TemporaryDirectory()
@@ -295,9 +309,9 @@ class StrategyTests(unittest.TestCase):
         )
         cost_calculator = CostCalculator(commission, book_ticker, depth)
         engine = ExecutionEngine(db, cost_calculator_factory=lambda: cost_calculator)
-        strategy = EMATrendStrategy(db, engine)
+        strategy = EmaFlowStrategy(db, engine)
         
-        # Simula tendência de baixa
+        # Tendência de baixa: EMA fast < EMA slow
         for i in range(60):
             close = 50000 - i * 10
             candle = Candle(
@@ -310,93 +324,67 @@ class StrategyTests(unittest.TestCase):
         temp_dir.cleanup()
     
     def test_entry_conditions_met(self):
-        # Indicadores já carregados em setUp com tendência de alta
-        # EMA 20 > EMA 50, agora faz pullback próximo à EMA 20
-        
-        # Pega valores atuais dos indicadores
         values = self.strategy.indicators.get_values()
         ema_fast = values["ema_fast"]
         
-        # Pullback próximo à EMA 20 (dentro do threshold de 0.5%)
-        pullback_close = ema_fast * 0.998  # 0.2% abaixo
+        pullback_close = ema_fast * 0.998
         candle = Candle(
             timestamp=1000000 + 60 * 300,
             open=pullback_close - 10, high=pullback_close + 5, low=pullback_close - 20, close=pullback_close, volume=100
         )
         signal = self.strategy.on_candle_closed(candle)
-        
-        # Pode ou não entrar dependendo das condições exatas
-        # O importante é que não crashe
         self.assertIn(signal.type, [SignalType.NONE, SignalType.BUY])
     
-    def test_position_size_is_capped_by_max_pct(self):
-        # Sem o teto, risco de 2% com stop de 1% compraria 20x o patrimônio.
-        self.strategy.max_position_pct = 10.0
-        ema_fast = 10000.0
-        close = 10001.0  # precisa fechar acima da EMA 20
-
-        signal = self.strategy._check_entry_conditions(
-            Candle(1, close, close + 1, close - 1, close, 10),
-            ema_fast=ema_fast,
-            ema_slow=ema_fast * 0.9,
-            atr=50.0,
-            close=close,
-        )
-
-        self.assertEqual(signal.type, SignalType.BUY)
-        # 10% de 100.000 = 10.000 USDT de exposição -> ~1 unidade.
-        self.assertAlmostEqual(signal.quantity, 1.0, places=3)
-
     def test_position_management_stop_loss(self):
-        # Força criação de posição
-        self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
+        self.engine.execute_buy("ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         self.strategy.load_state()
         self.assertIsNotNone(self.strategy.position)
-        
-        # Preço atinge stop
+
         candle = Candle(
             timestamp=1000000 + 61 * 300,
             open=48950, high=49000, low=48900, close=48900, volume=100
         )
         signal = self.strategy.on_candle_closed(candle)
-        
-        self.assertEqual(signal.type, SignalType.CLOSE)
-        self.assertIsNone(self.strategy.position)
-    
-    def test_profit_protection_activation(self):
-        self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
+        # A estratégia não fecha sozinha: quem executa o stop é o motor.
+        self.assertEqual(signal.type, SignalType.NONE)
+        self.assertTrue(self.engine.check_stop_loss("ema_flow", candle.low))
+
+        result = self.engine.execute_sell(
+            "ema_flow", "BTCUSDT", 49000.0, close_position=True
+        )
+        self.assertTrue(result.success)
+        self.assertIsNone(self.db.get_open_position("ema_flow"))
+
+    def test_trailing_stop_uses_atr_distance(self):
+        self.engine.execute_buy("ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         self.strategy.load_state()
-        
-        # Preço sobe para +1R (stop distance = 1000, +1R = 51000)
+
         candle = Candle(
             timestamp=1000000 + 61 * 300,
-            open=50500, high=51100, low=50500, close=51100, volume=100
+            open=50500, high=51150, low=50500, close=51100, volume=100
         )
         signal = self.strategy.on_candle_closed(candle)
-        
-        # Deve ativar proteção de lucro
-        self.assertTrue(self.strategy.profit_protection_active)
-        # Pode retornar UPDATE_STOP ou NONE dependendo se trailing já moveu
-    
-    def test_two_candles_below_ema20_exit(self):
-        self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
+
+        self.assertEqual(signal.type, SignalType.NONE)
+        position = self.db.get_open_position("ema_flow")
+        self.assertIsNotNone(position)
+        # O stop sobe, mas fica uma distância real abaixo do preço (ATR).
+        self.assertGreater(position.stop_price, 49000.0)
+        self.assertLess(position.stop_price, candle.close)
+
+    def test_position_stays_open_without_stop_hit(self):
+        self.engine.execute_buy("ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         self.strategy.load_state()
-        
-        # Pega EMA 20 atual
-        values = self.strategy.indicators.get_values()
-        ema_fast = values["ema_fast"]
-        
-        # Dois candles fechando abaixo da EMA 20
+
         for i in range(2):
             candle = Candle(
                 timestamp=1000000 + (61 + i) * 300,
-                open=ema_fast - 50, high=ema_fast - 10, low=ema_fast - 100, close=ema_fast - 50, volume=100
+                open=49900, high=49950, low=49850, close=49900, volume=100
             )
             signal = self.strategy.on_candle_closed(candle)
-        
-        # Segundo candle deve fechar posição
-        self.assertEqual(signal.type, SignalType.CLOSE)
-        self.assertIsNone(self.strategy.position)
+            self.assertEqual(signal.type, SignalType.NONE)
+
+        self.assertIsNotNone(self.db.get_open_position("ema_flow"))
 
 
 if __name__ == "__main__":

@@ -1,12 +1,15 @@
 """Página Configurações - Gerenciamento de API Keys."""
 
 import logging
+from dataclasses import replace
 from datetime import datetime
 
 import streamlit as st
 
+from cryptobot_lab.app_restart import request_restart
 from cryptobot_lab.binance_client import BinanceClient
 from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.engine_manager import restart_engine, running_engine
 from cryptobot_lab.theme import kv_card, page_title, section_header, theme_options_block
 
 
@@ -111,18 +114,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
 
     if selected_environment != settings_obj.binance_environment:
         database.save_settings(
-            Settings(
-                binance_api_key=settings_obj.binance_api_key,
-                binance_api_secret=settings_obj.binance_api_secret,
-                binance_connected=settings_obj.binance_connected,
-                binance_last_checked_at=settings_obj.binance_last_checked_at,
-                binance_environment=selected_environment,
-                binance_testnet_api_key=settings_obj.binance_testnet_api_key,
-                binance_testnet_api_secret=settings_obj.binance_testnet_api_secret,
-                binance_testnet_connected=settings_obj.binance_testnet_connected,
-                binance_testnet_last_checked_at=settings_obj.binance_testnet_last_checked_at,
-                execution_mode=settings_obj.execution_mode,
-            )
+            replace(settings_obj, binance_environment=selected_environment)
         )
         st.rerun()
 
@@ -218,13 +210,15 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
 
         if clean_key and clean_secret:
             if selected_environment == "demo":
-                test_settings = Settings(
+                test_settings = replace(
+                    settings_obj,
                     binance_api_key=clean_key,
                     binance_api_secret=clean_secret,
                     binance_environment="demo",
                 )
             else:
-                test_settings = Settings(
+                test_settings = replace(
+                    settings_obj,
                     binance_testnet_api_key=clean_key,
                     binance_testnet_api_secret=clean_secret,
                     binance_environment="testnet",
@@ -237,30 +231,22 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
 
             if result["success"]:
                 if selected_environment == "demo":
-                    final_settings = Settings(
+                    final_settings = replace(
+                        settings_obj,
                         binance_api_key=clean_key,
                         binance_api_secret=clean_secret,
                         binance_connected=True,
                         binance_last_checked_at=checked_at,
                         binance_environment="demo",
-                        binance_testnet_api_key=settings_obj.binance_testnet_api_key,
-                        binance_testnet_api_secret=settings_obj.binance_testnet_api_secret,
-                        binance_testnet_connected=settings_obj.binance_testnet_connected,
-                        binance_testnet_last_checked_at=settings_obj.binance_testnet_last_checked_at,
-                        execution_mode=settings_obj.execution_mode,
                     )
                 else:
-                    final_settings = Settings(
+                    final_settings = replace(
+                        settings_obj,
                         binance_testnet_api_key=clean_key,
                         binance_testnet_api_secret=clean_secret,
                         binance_testnet_connected=True,
                         binance_testnet_last_checked_at=checked_at,
                         binance_environment="testnet",
-                        binance_api_key=settings_obj.binance_api_key,
-                        binance_api_secret=settings_obj.binance_api_secret,
-                        binance_connected=settings_obj.binance_connected,
-                        binance_last_checked_at=settings_obj.binance_last_checked_at,
-                        execution_mode=settings_obj.execution_mode,
                     )
 
                 database.save_settings(final_settings)
@@ -282,30 +268,22 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                 st.warning("Relógio do sistema dessincronizado com a Binance. Sincronize o horário e tente de novo.")
         else:
             if selected_environment == "demo":
-                final_settings = Settings(
+                final_settings = replace(
+                    settings_obj,
                     binance_api_key="",
                     binance_api_secret="",
                     binance_connected=False,
                     binance_last_checked_at="",
                     binance_environment="demo",
-                    binance_testnet_api_key=settings_obj.binance_testnet_api_key,
-                    binance_testnet_api_secret=settings_obj.binance_testnet_api_secret,
-                    binance_testnet_connected=settings_obj.binance_testnet_connected,
-                    binance_testnet_last_checked_at=settings_obj.binance_testnet_last_checked_at,
-                    execution_mode=settings_obj.execution_mode,
                 )
             else:
-                final_settings = Settings(
+                final_settings = replace(
+                    settings_obj,
                     binance_testnet_api_key="",
                     binance_testnet_api_secret="",
                     binance_testnet_connected=False,
                     binance_testnet_last_checked_at="",
                     binance_environment="testnet",
-                    binance_api_key=settings_obj.binance_api_key,
-                    binance_api_secret=settings_obj.binance_api_secret,
-                    binance_connected=settings_obj.binance_connected,
-                    binance_last_checked_at=settings_obj.binance_last_checked_at,
-                    execution_mode=settings_obj.execution_mode,
                 )
 
             database.save_settings(final_settings)
@@ -321,3 +299,46 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
         [("Arquivo", str(database.path))],
         tag="SQLite",
     )
+
+    st.divider()
+    section_header("Controle global", "Motor de trading e aplicação")
+    if st.button(
+        "Reiniciar motor",
+        type="secondary",
+        use_container_width=True,
+        help="Relê o banco e recria as estratégias. Não recarrega código Python alterado.",
+    ):
+        restart_engine(database)
+        st.session_state["settings_flash"] = ("success", "Motor reiniciado com sucesso.")
+        st.rerun()
+    st.caption(
+        "Use este botão depois de ativar/desativar estratégias ou alterar parâmetros no banco. "
+        "Alterações feitas no código Python só valem com o reinício da aplicação abaixo."
+    )
+
+    open_positions = [
+        position
+        for position in database.get_all_positions()
+        if position.status == "open"
+    ]
+    if open_positions:
+        st.info(
+            f"{len(open_positions)} posição(ões) aberta(s). O stop continua gravado no banco "
+            "e volta a ser executado assim que a aplicação subir novamente."
+        )
+
+    confirm_restart = st.checkbox(
+        "Confirmo que quero reiniciar a aplicação (a tela vai cair por alguns segundos)",
+        key="confirm_app_restart",
+    )
+    if st.button(
+        "Reiniciar aplicação (aplica código novo)",
+        type="primary",
+        use_container_width=True,
+        disabled=not confirm_restart,
+    ):
+        engine = running_engine(database)
+        if engine is not None:
+            engine.stop()
+        st.success("Reiniciando... a página reconecta em alguns segundos.")
+        request_restart()

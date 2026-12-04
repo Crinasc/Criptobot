@@ -1,5 +1,6 @@
 """Persistência SQLite local para configurações da integração Binance Spot Demo."""
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -122,6 +123,8 @@ class Trade:
     executed_at: str = ""
     strategy_id: str = ""
     cost_breakdown: str = ""  # JSON string
+    # ID da ordem na Binance (quando o trade veio de uma execução/importação real).
+    exchange_order_id: str = ""
 
     def validate(self) -> None:
         if self.side not in ("buy", "sell"):
@@ -203,10 +206,20 @@ class Database:
                 "binance_testnet_last_checked_at": "TEXT NOT NULL DEFAULT ''",
                 "execution_mode": "TEXT NOT NULL DEFAULT 'simulated'",
                 "bot_enabled": "INTEGER NOT NULL DEFAULT 0",
+                "strategies_seeded": "INTEGER NOT NULL DEFAULT 0",
             }
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
                     connection.execute(f"ALTER TABLE settings ADD COLUMN {column_name} {column_def}")
+
+            # A linha de settings precisa existir antes do seed das estratégias.
+            connection.execute(
+                """INSERT OR IGNORE INTO settings
+                   (id, workspace_name, display_currency, history_limit,
+                    binance_api_key, binance_api_secret, binance_connected,
+                    binance_last_checked_at, binance_environment)
+                   VALUES (1, 'CryptoBot Lab', 'BRL', 100, '', '', 0, '', 'demo')"""
+            )
 
             # Migração única para o Binance Demo: não limpa chaves Testnet existentes.
             if not had_environment:
@@ -276,9 +289,22 @@ class Database:
                     is_entry INTEGER NOT NULL DEFAULT 1,
                     executed_at TEXT NOT NULL DEFAULT '',
                     strategy_id TEXT NOT NULL DEFAULT '',
-                    cost_breakdown TEXT NOT NULL DEFAULT ''
+                    cost_breakdown TEXT NOT NULL DEFAULT '',
+                    exchange_order_id TEXT NOT NULL DEFAULT ''
                 )
             """)
+            trade_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(trades)").fetchall()
+            }
+            if "exchange_order_id" not in trade_columns:
+                connection.execute(
+                    "ALTER TABLE trades ADD COLUMN exchange_order_id TEXT NOT NULL DEFAULT ''"
+                )
+            # Evita importar a mesma ordem da Binance mais de uma vez.
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_exchange_order "
+                "ON trades(exchange_order_id) WHERE exchange_order_id <> ''"
+            )
 
             # Configurações de estratégias
             connection.execute("""
@@ -303,35 +329,75 @@ class Database:
             if result.rowcount:
                 self._event(connection, "Sistema", "Carteira simulada inicializada com 10000 USDT.")
 
-            # Insere estratégia padrão EMA Trend se não existir
-            import json
-            default_params = json.dumps({
-                "ema_fast": 20,
-                "ema_slow": 50,
-                "atr_period": 14,
-                "atr_multiplier_stop": 2.0,
-                "atr_multiplier_trailing": 2.0,
-                "risk_per_trade_pct": 2.0,
-                "max_position_pct": 20.0,
-                "pullback_threshold_pct": 0.5,
-                "confirmation_candles": 2,
-            })
-            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            connection.execute(
-                """INSERT OR IGNORE INTO strategies
-                   (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                ("ema_trend", "EMA Trend Following", 0, "BTCUSDT", "5m", default_params, now, now)
-            )
-
-            result = connection.execute(
-                """INSERT OR IGNORE INTO settings
-                   (id, workspace_name, display_currency, history_limit,
-                    binance_api_key, binance_api_secret, binance_connected,
-                    binance_last_checked_at, binance_environment)
-                   VALUES (1, 'CryptoBot Lab', 'BRL', 100, '', '', 0, '', 'demo')"""
-            )
-            if result.rowcount:
+            # Estratégias padrão são inseridas UMA vez. Depois disso, excluir
+            # uma estratégia é definitivo: ela não volta no próximo start.
+            seeded = connection.execute(
+                "SELECT strategies_seeded FROM settings WHERE id = 1"
+            ).fetchone()
+            if not seeded or not seeded["strategies_seeded"]:
+                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                defaults = [
+                    (
+                        "ema_flow",
+                        "Fluxo de Médias & Trilho Dinâmico",
+                        {
+                            "ema_fast": 9,
+                            "ema_slow": 21,
+                            "atr_period": 14,
+                            "volume_ma_period": 20,
+                            "atr_multiplier_stop": 1.5,
+                            "atr_multiplier_trailing": 2.0,
+                            "risk_per_trade_pct": 2.0,
+                            "max_position_pct": 15.0,
+                        },
+                    ),
+                    (
+                        "supertrend_sar",
+                        "SuperTrend + MACD Fluxo Contínuo",
+                        {
+                            "super_trend_period": 10,
+                            "super_trend_multiplier": 3.0,
+                            "macd_fast": 12,
+                            "macd_slow": 26,
+                            "macd_signal": 9,
+                            "atr_period": 14,
+                            "atr_multiplier_stop": 1.5,
+                            "risk_per_trade_pct": 2.0,
+                            "max_position_pct": 15.0,
+                        },
+                    ),
+                    (
+                        "donchian_turtle",
+                        "Rompimento Donchian + Chandelier Exit",
+                        {
+                            "donchian_period": 20,
+                            "atr_period": 14,
+                            "atr_multiplier_stop": 2.5,
+                            "trailing_atr_multiplier": 1.5,
+                            "risk_per_trade_pct": 2.0,
+                            "max_position_pct": 15.0,
+                        },
+                    ),
+                ]
+                for strategy_id, name, params in defaults:
+                    connection.execute(
+                        """INSERT OR IGNORE INTO strategies
+                           (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            strategy_id,
+                            name,
+                            0,
+                            "BTCUSDT",
+                            "5m",
+                            json.dumps(params),
+                            now,
+                            now,
+                        ),
+                    )
+                connection.execute(
+                    "UPDATE settings SET strategies_seeded = 1 WHERE id = 1"
+                )
                 self._event(connection, "Sistema", "Banco local inicializado.")
 
     def load_settings(self) -> Settings:
@@ -575,6 +641,21 @@ class Database:
             fees_paid=row["fees_paid"],
         )
 
+    def has_open_position_for_symbol(self, symbol: str, exclude_strategy_id: str = "") -> bool:
+        """Verifica se existe qualquer posição aberta para o símbolo (trava global de 1 posição por símbolo)."""
+        with self.connection() as connection:
+            if exclude_strategy_id:
+                row = connection.execute(
+                    "SELECT 1 FROM positions WHERE symbol = ? AND status = 'open' AND strategy_id <> ? LIMIT 1",
+                    (symbol, exclude_strategy_id),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT 1 FROM positions WHERE symbol = ? AND status = 'open' LIMIT 1",
+                    (symbol,),
+                ).fetchone()
+        return row is not None
+
     def close_all_open_positions(self) -> int:
         """Encerra localmente todas as posições abertas (sem enviar ordens)."""
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -650,14 +731,14 @@ class Database:
     # ==================== TRADES ====================
     def create_trade(self, trade: Trade) -> int:
         trade.validate()
-        import json
         cost_breakdown_json = json.dumps(trade.cost_breakdown) if trade.cost_breakdown else ""
         with self.connection() as connection:
             cursor = connection.execute(
                 """INSERT INTO trades
                    (position_id, symbol, side, quantity, price, fee, spread_cost,
-                    slippage_cost, total_cost, is_entry, executed_at, strategy_id, cost_breakdown)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    slippage_cost, total_cost, is_entry, executed_at, strategy_id,
+                    cost_breakdown, exchange_order_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     trade.position_id,
                     trade.symbol,
@@ -672,13 +753,13 @@ class Database:
                     trade.executed_at,
                     trade.strategy_id,
                     cost_breakdown_json,
+                    trade.exchange_order_id,
                 ),
             )
             self._event(connection, "Trade", f"Trade {trade.side} {trade.symbol} @ {trade.price} registrado.")
             return cursor.lastrowid
 
     def get_trades_for_position(self, position_id: int) -> list[Trade]:
-        import json
         with self.connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM trades WHERE position_id = ? ORDER BY id",
@@ -704,11 +785,11 @@ class Database:
                 executed_at=row["executed_at"],
                 strategy_id=row["strategy_id"],
                 cost_breakdown=cost_breakdown,
+                exchange_order_id=row["exchange_order_id"] if "exchange_order_id" in keys else "",
             ))
         return trades
 
     def get_all_trades(self, strategy_id: str | None = None, limit: int = 100) -> list[Trade]:
-        import json
         with self.connection() as connection:
             if strategy_id:
                 rows = connection.execute(
@@ -740,8 +821,91 @@ class Database:
                 executed_at=row["executed_at"],
                 strategy_id=row["strategy_id"],
                 cost_breakdown=cost_breakdown,
+                exchange_order_id=row["exchange_order_id"] if "exchange_order_id" in keys else "",
             ))
         return trades
+
+    def import_exchange_trades(self, trades: list[Trade]) -> int:
+        """Importa ordens da Binance, ignorando IDs já registrados.
+
+        Retorna quantas ordens novas foram gravadas.
+        """
+        if not trades:
+            return 0
+
+        imported = 0
+        with self.connection() as connection:
+            existing: set[str] = set()
+            existing_raw: set[str] = set()
+            rows = connection.execute(
+                "SELECT exchange_order_id, cost_breakdown FROM trades "
+                "WHERE exchange_order_id <> '' OR cost_breakdown <> ''"
+            ).fetchall()
+            for row in rows:
+                order_id = (row["exchange_order_id"] or "").strip()
+                if order_id:
+                    existing.add(order_id)
+                    continue
+                # Registros antigos sem exchange_order_id: reconstrói a chave
+                # a partir do breakdown, quando possível.
+                try:
+                    breakdown = json.loads(row["cost_breakdown"])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(breakdown, dict) or not breakdown.get("order_id"):
+                    continue
+                raw_id = str(breakdown["order_id"])
+                mode = str(breakdown.get("mode", "")).strip().lower()
+                if mode in ("demo", "testnet"):
+                    existing.add(f"{mode}:{raw_id}")
+                else:
+                    existing_raw.add(raw_id)
+
+            for trade in trades:
+                order_id = (trade.exchange_order_id or "").strip()
+                raw_id = order_id.split(":", 1)[-1] if order_id else ""
+                # Deduplica pelo ID prefixado (demo:/testnet:) e também pelo ID
+                # cru de registros legados sem ambiente.
+                if order_id and (order_id in existing or raw_id in existing_raw):
+                    continue
+                trade.validate()
+                cost_breakdown_json = (
+                    json.dumps(trade.cost_breakdown) if trade.cost_breakdown else ""
+                )
+                connection.execute(
+                    """INSERT INTO trades
+                       (position_id, symbol, side, quantity, price, fee, spread_cost,
+                        slippage_cost, total_cost, is_entry, executed_at, strategy_id,
+                        cost_breakdown, exchange_order_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        trade.position_id,
+                        trade.symbol,
+                        trade.side,
+                        trade.quantity,
+                        trade.price,
+                        trade.fee,
+                        trade.spread_cost,
+                        trade.slippage_cost,
+                        trade.total_cost,
+                        1 if trade.is_entry else 0,
+                        trade.executed_at,
+                        trade.strategy_id,
+                        cost_breakdown_json,
+                        order_id,
+                    ),
+                )
+                if order_id:
+                    existing.add(order_id)
+                imported += 1
+
+            if imported:
+                self._event(
+                    connection,
+                    "Trade",
+                    f"{imported} ordem(ns) da Binance importada(s) para o histórico.",
+                )
+        return imported
 
     # ==================== ESTRATÉGIAS ====================
     def load_strategies(self) -> list[StrategyConfig]:
@@ -815,3 +979,17 @@ class Database:
         )
         self.save_strategy(new_strategy)
         return new_strategy
+
+    def delete_strategy(self, strategy_id: str) -> bool:
+        """Remove a estratégia do banco. Não toca em posições nem trades já gravados."""
+        with self.connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM strategies WHERE id = ?", (strategy_id,)
+            )
+            if cursor.rowcount:
+                self._event(
+                    connection,
+                    "Estratégia",
+                    f"Estratégia {strategy_id} excluída.",
+                )
+            return cursor.rowcount > 0

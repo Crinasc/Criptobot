@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,47 +58,72 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.engine.stop()
 
     def test_disabled_strategy_is_not_loaded(self):
-        self.assertNotIn("ema_trend", self.engine.strategies)
+        self.assertNotIn("ema_flow", self.engine.strategies)
 
     def test_enabling_strategy_starts_operating_immediately(self):
-        self.db.toggle_strategy("ema_trend", True)
+        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
+        self.db.toggle_strategy("ema_flow", True)
         self.engine.reload_strategies()
 
-        self.assertIn("ema_trend", self.engine.strategies)
-        strategy = self.engine.strategies["ema_trend"]
+        self.assertIn("ema_flow", self.engine.strategies)
+        strategy = self.engine.strategies["ema_flow"]
         self.assertTrue(strategy.entries_enabled)
         # Warm-up histórico deixou os indicadores prontos para operar já.
         self.assertTrue(strategy.indicators.is_ready())
 
+    def test_bot_disabled_blocks_entries_but_keeps_strategy_loaded(self):
+        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=False))
+        self.db.toggle_strategy("ema_flow", True)
+        self.engine.reload_strategies()
+
+        self.assertIn("ema_flow", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["ema_flow"].entries_enabled)
+
+        # Ao ligar o robô, o próximo ciclo libera as entradas.
+        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
+        self.engine.reload_strategies()
+        self.assertTrue(self.engine.strategies["ema_flow"].entries_enabled)
+
+    def test_disabling_strategy_without_bot_keeps_entries_blocked(self):
+        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
+        self.db.toggle_strategy("ema_flow", True)
+        self.engine.reload_strategies()
+        self.assertTrue(self.engine.strategies["ema_flow"].entries_enabled)
+
+        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=False))
+        self.engine.reload_strategies()
+        self.assertIn("ema_flow", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["ema_flow"].entries_enabled)
+
     def test_disabling_without_position_removes_strategy(self):
-        self.db.toggle_strategy("ema_trend", True)
+        self.db.toggle_strategy("ema_flow", True)
         self.engine.reload_strategies()
-        self.assertIn("ema_trend", self.engine.strategies)
+        self.assertIn("ema_flow", self.engine.strategies)
 
-        self.db.toggle_strategy("ema_trend", False)
+        self.db.toggle_strategy("ema_flow", False)
         self.engine.reload_strategies()
 
-        self.assertNotIn("ema_trend", self.engine.strategies)
+        self.assertNotIn("ema_flow", self.engine.strategies)
 
     def test_disabling_with_open_position_keeps_managing_it(self):
-        self.db.toggle_strategy("ema_trend", True)
+        self.db.toggle_strategy("ema_flow", True)
         self.engine.reload_strategies()
 
         self.engine.engine.execute_buy(
-            "ema_trend", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+            "ema_flow", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
         )
-        self.engine.strategies["ema_trend"].load_state()
+        self.engine.strategies["ema_flow"].load_state()
 
-        self.db.toggle_strategy("ema_trend", False)
+        self.db.toggle_strategy("ema_flow", False)
         self.engine.reload_strategies()
 
         # Continua no motor, mas sem novas entradas.
-        self.assertIn("ema_trend", self.engine.strategies)
-        self.assertFalse(self.engine.strategies["ema_trend"].entries_enabled)
-        self.assertIsNotNone(self.db.get_open_position("ema_trend"))
+        self.assertIn("ema_flow", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["ema_flow"].entries_enabled)
+        self.assertIsNotNone(self.db.get_open_position("ema_flow"))
 
         # Um candle que atinge o stop deve fechar a posição mesmo desativada.
-        last_ts = self.engine._strategy_last_ts["ema_trend"]
+        last_ts = self.engine._strategy_last_ts["ema_flow"]
         self.engine._process_candle(
             Candle(
                 timestamp=last_ts + 300_000,
@@ -109,28 +135,59 @@ class BackgroundEngineSyncTests(unittest.TestCase):
             )
         )
 
-        self.assertIsNone(self.db.get_open_position("ema_trend"))
+        self.assertIsNone(self.db.get_open_position("ema_flow"))
 
         # Sem posição, a próxima reconciliação remove a estratégia do motor.
         self.engine.reload_strategies()
+        self.assertNotIn("ema_flow", self.engine.strategies)
+
+    def test_stop_is_enforced_without_loaded_strategy(self):
+        # Posição órfã: a estratégia não existe mais no código, mas o stop
+        # precisa continuar sendo executado pelo motor.
+        result = self.engine.engine.execute_buy(
+            "ema_trend", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertTrue(result.success)
         self.assertNotIn("ema_trend", self.engine.strategies)
 
+        self.engine._enforce_protective_stops({"BTCUSDT": 48900.0})
+
+        self.assertIsNone(self.db.get_open_position("ema_trend"))
+
     def test_disabled_strategy_does_not_open_new_entries(self):
-        self.db.toggle_strategy("ema_trend", True)
+        self.db.toggle_strategy("ema_flow", True)
         self.engine.reload_strategies()
-        strategy = self.engine.strategies["ema_trend"]
-
+        strategy = self.engine.strategies["ema_flow"]
         strategy.entries_enabled = False
-        signal = strategy._check_entry_conditions(
-            Candle(1, 100, 101, 99, 100, 10),
-            ema_fast=100.0,
-            ema_slow=90.0,
-            atr=1.0,
-            close=100.0,
-        )
 
-        self.assertEqual(signal.type.value, "none")
-        self.assertIn("desativada", signal.reason.lower())
+        for i in range(120):
+            close = 50000 + i * 40
+            strategy.on_candle_closed(
+                Candle(
+                    timestamp=2_000_000_000_000 + i * 300_000,
+                    open=close - 5,
+                    high=close + 20,
+                    low=close - 25,
+                    close=close,
+                    volume=100.0 + i * 5,
+                )
+            )
+
+        self.assertIsNone(self.db.get_open_position("ema_flow"))
+
+        strategy.entries_enabled = True
+        close = 50000 + 120 * 40
+        strategy.on_candle_closed(
+            Candle(
+                timestamp=2_000_000_000_000 + 120 * 300_000,
+                open=close - 5,
+                high=close + 20,
+                low=close - 25,
+                close=close,
+                volume=1000.0,
+            )
+        )
+        self.assertIsNotNone(self.db.get_open_position("ema_flow"))
 
 
 if __name__ == "__main__":

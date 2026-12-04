@@ -2,6 +2,12 @@
 __pycache__/
 *.py[cod]
 *.sqlite3*
+*.db
+*.db-journal
 *.log*
+*.sync.json
+*.sync.json.tmp
 .env
+.pytest_cache/
 .commandcode/
+%TEMP%/
