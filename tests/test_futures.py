@@ -19,6 +19,7 @@ class FakeFuturesClient:
         self.price = price
         self.fail_stop = fail_stop
         self.calls = []
+        self.client_order_ids = []
         self._next_order = 1
         self._next_stop = 100
 
@@ -50,14 +51,18 @@ class FakeFuturesClient:
         self.calls.append(("cancel_all", symbol))
         return {"success": True}
 
-    def place_market_order(self, symbol, side, quantity, reduce_only=False):
+    def place_market_order(
+        self, symbol, side, quantity, reduce_only=False, new_client_order_id=None
+    ):
         self.calls.append(("market", side, quantity, reduce_only))
+        self.client_order_ids.append(new_client_order_id)
         order_id = self._next_order
         self._next_order += 1
         return {
             "success": True,
             "order": {
                 "orderId": order_id,
+                "clientOrderId": new_client_order_id or f"fake-{order_id}",
                 "executedQty": f"{quantity:.8f}",
                 "avgPrice": f"{self.price:.8f}",
                 "cumQuote": f"{quantity * self.price:.8f}",

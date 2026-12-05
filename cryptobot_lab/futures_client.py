@@ -242,6 +242,7 @@ class BinanceFuturesClient:
         side: str,
         quantity: float,
         reduce_only: bool = False,
+        new_client_order_id: str | None = None,
     ) -> dict[str, Any]:
         if not self.is_configured():
             return {"success": False, "message": "Chaves da API Futures não configuradas."}
@@ -254,11 +255,47 @@ class BinanceFuturesClient:
         }
         if reduce_only:
             params["reduceOnly"] = "true"
+        if new_client_order_id:
+            params["newClientOrderId"] = new_client_order_id
         try:
             order = self._signed_request(self.client.futures_create_order, **params)
             return {"success": True, "order": order}
         except Exception as exc:
             return self._error_result(exc, "enviar ordem a mercado")
+
+    def get_order(
+        self,
+        symbol: str,
+        order_id: int | str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Consulta uma ordem Futures por id ou por clientOrderId.
+
+        Ordem inexistente (-2013) retorna ``{"success": False,
+        "not_found": True}`` em vez de levantar exceção.
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        if order_id is None and not client_order_id:
+            return {"success": False, "message": "Informe order_id ou client_order_id."}
+        try:
+            params: dict[str, Any] = {"symbol": symbol}
+            if order_id is not None:
+                params["orderId"] = order_id
+            if client_order_id:
+                params["origClientOrderId"] = client_order_id
+            order = self._signed_request(self.client.futures_get_order, **params)
+            return {"success": True, "order": order}
+        except BinanceAPIException as exc:
+            if exc.code == -2013 or "Order does not exist" in str(exc.message):
+                return {
+                    "success": False,
+                    "not_found": True,
+                    "message": "Ordem não encontrada na Binance Futures.",
+                }
+            return self._error_result(exc, "consultar ordem")
+        except Exception as exc:
+            return self._error_result(exc, "consultar ordem")
 
     def place_stop_market(
         self,

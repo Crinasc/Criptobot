@@ -97,6 +97,51 @@ class BackgroundEngine:
         # Carrega o estado inicial (ativa estratégias habilitadas / recupera posições)
         self._sync_strategies()
 
+        # Reconciliação inicial com a Binance, antes das primeiras entradas.
+        self._last_reconcile = 0.0
+        self._reconcile_on_startup()
+
+    def _reconcile_on_startup(self) -> None:
+        """Reconciliação com a Binance na inicialização (NF2).
+
+        Futures: fecha localmente posições que a Binance não tem mais.
+        Spot: só registra divergências no log. Nunca envia ordens e nunca
+        impede a subida do motor: qualquer falha só vira log.
+        """
+        try:
+            settings = self.db.load_settings()
+        except Exception:
+            return
+        if settings.execution_mode != "demo":
+            return
+        try:
+            if settings.execution_product == "usdm_futures":
+                self.engine.reconcile_futures_positions()
+            else:
+                self.engine.reconcile_spot_startup()
+        except Exception:
+            self.logger.exception(
+                "Falha na reconciliação inicial; o motor continua sem ela."
+            )
+        finally:
+            self._last_reconcile = time.time()
+
+    def _maybe_reconcile(self) -> None:
+        """Reconciliação periódica (a cada 5 min, como o sync de carteira)."""
+        if time.time() - self._last_reconcile <= 300:
+            return
+        self._last_reconcile = time.time()
+        try:
+            settings = self.settings
+            if settings.execution_mode != "demo":
+                return
+            if settings.execution_product == "usdm_futures":
+                self.engine.reconcile_futures_positions()
+            else:
+                self.engine.reconcile_spot_startup()
+        except Exception:
+            self.logger.exception("Falha na reconciliação periódica.")
+
     def _cost_calculator_for_symbol(self, symbol: str) -> CostCalculator | None:
         """Estima custos simulados com comissão e livro atuais, quando conectados."""
         try:
@@ -470,6 +515,9 @@ class BackgroundEngine:
 
                 # 1. Atualiza preço atual (polling mais frequente)
                 self._update_current_price()
+
+                # 1b. Reconciliação periódica com a Binance (a cada 5 min).
+                self._maybe_reconcile()
 
                 # 2. Verifica se deve processar novo candle (5min)
                 self._check_and_process_candle()

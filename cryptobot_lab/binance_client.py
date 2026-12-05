@@ -536,7 +536,9 @@ class BinanceClient:
         except Exception as exc:
             return self._error_result(exc, "consultar regras do par")
 
-    def place_market_buy(self, symbol: str, quote_amount: float) -> dict[str, Any]:
+    def place_market_buy(
+        self, symbol: str, quote_amount: float, new_client_order_id: str | None = None
+    ) -> dict[str, Any]:
         """Envia uma ordem MARKET de compra gastando `quote_amount` (ex.: USDT)."""
         if not self.is_configured():
             return {"success": False, "message": "Chaves da API não configuradas."}
@@ -544,18 +546,22 @@ class BinanceClient:
             return {"success": False, "message": "Valor da ordem deve ser positivo."}
 
         try:
-            order = self._signed_request(
-                self.client.create_order,
-                symbol=symbol,
-                side="BUY",
-                type="MARKET",
-                quoteOrderQty=f"{quote_amount:.8f}",
-            )
+            params: dict[str, Any] = {
+                "symbol": symbol,
+                "side": "BUY",
+                "type": "MARKET",
+                "quoteOrderQty": f"{quote_amount:.8f}",
+            }
+            if new_client_order_id:
+                params["newClientOrderId"] = new_client_order_id
+            order = self._signed_request(self.client.create_order, **params)
             return {"success": True, "order": order}
         except Exception as exc:
             return self._error_result(exc, "enviar ordem de compra")
 
-    def place_market_sell(self, symbol: str, quantity: float) -> dict[str, Any]:
+    def place_market_sell(
+        self, symbol: str, quantity: float, new_client_order_id: str | None = None
+    ) -> dict[str, Any]:
         """Envia uma ordem MARKET de venda da quantidade informada do ativo base."""
         if not self.is_configured():
             return {"success": False, "message": "Chaves da API não configuradas."}
@@ -563,16 +569,63 @@ class BinanceClient:
             return {"success": False, "message": "Quantidade da ordem deve ser positiva."}
 
         try:
-            order = self._signed_request(
-                self.client.create_order,
-                symbol=symbol,
-                side="SELL",
-                type="MARKET",
-                quantity=f"{quantity:.8f}",
-            )
+            params: dict[str, Any] = {
+                "symbol": symbol,
+                "side": "SELL",
+                "type": "MARKET",
+                "quantity": f"{quantity:.8f}",
+            }
+            if new_client_order_id:
+                params["newClientOrderId"] = new_client_order_id
+            order = self._signed_request(self.client.create_order, **params)
             return {"success": True, "order": order}
         except Exception as exc:
             return self._error_result(exc, "enviar ordem de venda")
+
+    def get_order(
+        self,
+        symbol: str,
+        order_id: int | str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Consulta uma ordem por id (Binance) ou por clientOrderId.
+
+        Ordem inexistente (-2013) retorna ``{"success": False,
+        "not_found": True}`` em vez de levantar exceção, para que o motor
+        possa distinguir "não executou" de "não encontrada".
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+        if order_id is None and not client_order_id:
+            return {"success": False, "message": "Informe order_id ou client_order_id."}
+        try:
+            params: dict[str, Any] = {"symbol": symbol}
+            if order_id is not None:
+                params["orderId"] = order_id
+            if client_order_id:
+                params["origClientOrderId"] = client_order_id
+            order = self._signed_request(self.client.get_order, **params)
+            return {"success": True, "order": order}
+        except BinanceAPIException as exc:
+            if exc.code == -2013 or "Order does not exist" in str(exc.message):
+                return {
+                    "success": False,
+                    "not_found": True,
+                    "message": "Ordem não encontrada na Binance.",
+                }
+            return self._error_result(exc, "consultar ordem")
+        except Exception as exc:
+            return self._error_result(exc, "consultar ordem")
+
+    def get_open_orders(self, symbol: str) -> dict[str, Any]:
+        """Lista as ordens abertas do símbolo (para reconciliação leve)."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API não configuradas."}
+        try:
+            orders = self._signed_request(self.client.get_open_orders, symbol=symbol)
+            return {"success": True, "orders": orders}
+        except Exception as exc:
+            return self._error_result(exc, "consultar ordens abertas")
 
     @staticmethod
     def parse_order_fill(order: dict[str, Any], base_asset: str, quote_asset: str) -> dict[str, Any]:

@@ -33,6 +33,10 @@ class Settings:
     futures_connected: bool = False
     futures_can_trade: bool = False
     futures_last_checked_at: str = ""
+    # Regra de perda máxima do dia: limite = max(daily_loss_pct% do
+    # patrimônio, daily_loss_profit_share_pct% do lucro já realizado no dia).
+    daily_loss_pct: float = 2.0
+    daily_loss_profit_share_pct: float = 50.0
 
     @property
     def effective_futures_api_key(self) -> str:
@@ -113,6 +117,16 @@ class Settings:
             raise ValueError("Permissão de negociação Futures exige conexão validada.")
         if self.execution_mode not in ("simulated", "demo"):
             raise ValueError("Modo de execução inválido.")
+        for field_name, value in (
+            ("daily_loss_pct", self.daily_loss_pct),
+            ("daily_loss_profit_share_pct", self.daily_loss_profit_share_pct),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 <= float(value) <= 100
+            ):
+                raise ValueError(f"{field_name} deve ser um número entre 0 e 100.")
 
 
 @dataclass(frozen=True)
@@ -256,7 +270,9 @@ class Database:
                     futures_api_secret TEXT NOT NULL DEFAULT '',
                     futures_connected INTEGER NOT NULL DEFAULT 0,
                     futures_can_trade INTEGER NOT NULL DEFAULT 0,
-                    futures_last_checked_at TEXT NOT NULL DEFAULT ''
+                    futures_last_checked_at TEXT NOT NULL DEFAULT '',
+                    daily_loss_pct REAL NOT NULL DEFAULT 2.0,
+                    daily_loss_profit_share_pct REAL NOT NULL DEFAULT 50.0
                 )
             """)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(settings)").fetchall()}
@@ -283,6 +299,8 @@ class Database:
                 "futures_connected": "INTEGER NOT NULL DEFAULT 0",
                 "futures_can_trade": "INTEGER NOT NULL DEFAULT 0",
                 "futures_last_checked_at": "TEXT NOT NULL DEFAULT ''",
+                "daily_loss_pct": "REAL NOT NULL DEFAULT 2.0",
+                "daily_loss_profit_share_pct": "REAL NOT NULL DEFAULT 50.0",
             }
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
@@ -556,6 +574,8 @@ class Database:
             futures_connected=bool(row["futures_connected"]) if "futures_connected" in keys else False,
             futures_can_trade=bool(row["futures_can_trade"]) if "futures_can_trade" in keys else False,
             futures_last_checked_at=row["futures_last_checked_at"] if "futures_last_checked_at" in keys else "",
+            daily_loss_pct=float(row["daily_loss_pct"]) if "daily_loss_pct" in keys else 2.0,
+            daily_loss_profit_share_pct=float(row["daily_loss_profit_share_pct"]) if "daily_loss_profit_share_pct" in keys else 50.0,
         )
         settings.validate()
         return settings
@@ -624,7 +644,9 @@ class Database:
                         futures_api_secret = ?,
                         futures_connected = ?,
                         futures_can_trade = ?,
-                        futures_last_checked_at = ?
+                        futures_last_checked_at = ?,
+                        daily_loss_pct = ?,
+                        daily_loss_profit_share_pct = ?
                     WHERE id = 1""",
                 (
                     clean_key,
@@ -646,6 +668,8 @@ class Database:
                     1 if settings.futures_connected else 0,
                     1 if settings.futures_can_trade else 0,
                     settings.futures_last_checked_at.strip(),
+                    float(settings.daily_loss_pct),
+                    float(settings.daily_loss_profit_share_pct),
                 ),
             )
             if settings.execution_product == "usdm_futures":

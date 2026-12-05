@@ -1,12 +1,14 @@
 """Carteira simulada e motor de execução de operações."""
 
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
 from cryptobot_lab.cost_calculator import CostCalculator, CostBreakdown
+from cryptobot_lab.daily_loss import daily_loss_status
 from cryptobot_lab.database import Database, Position, Trade, SimulatedWallet as DBWallet
 
 
@@ -44,6 +46,7 @@ class SimulatedWalletManager:
 
     def __init__(self, database: Database):
         self.db = database
+        self.logger = logging.getLogger("cryptobot_lab.engine")
 
     def get_wallet(self) -> DBWallet:
         return self.db.load_wallet()
@@ -139,6 +142,16 @@ class SimulatedWalletManager:
         """
         wallet = self.db.load_wallet()
         available = wallet.available_balance + margin + realized_pnl
+        if margin > wallet.invested_capital + 1e-6:
+            # NF19: o clamp abaixo descartaria o excedente em silêncio.
+            # Devolver mais margem do que foi investido indica erro de
+            # contabilidade no fechamento; registra antes de clampar.
+            self.logger.warning(
+                "Margem a devolver (%.2f) excede o investido (%.2f); "
+                "o excedente será descartado pelo clamp.",
+                margin,
+                wallet.invested_capital,
+            )
         invested = max(0.0, wallet.invested_capital - margin)
         if invested <= 1e-8:
             invested = 0.0
@@ -199,6 +212,34 @@ class ExecutionEngine:
             else "Binance Testnet"
         )
 
+    def _daily_loss_block(self, settings) -> ExecutionResult | None:
+        """Bloqueio de NOVAS entradas quando o limite de perda do dia bateu.
+
+        Retorna o ExecutionResult de falha (mensagem em pt-BR) ou None
+        quando a entrada pode seguir. Só os caminhos de abertura chamam
+        este método: fechamentos por stop/trailing/manual nunca passam por
+        aqui. Se a checagem falhar por erro inesperado, registra warning e
+        NÃO bloqueia (fail-open com log), para um erro de leitura não travar
+        a operação.
+        """
+        try:
+            status = daily_loss_status(self.db, settings)
+        except Exception as exc:  # pragma: no cover - erro de leitura do banco
+            self.logger.warning(
+                "Não foi possível verificar o limite de perda do dia: %s", exc
+            )
+            return None
+        if not status.hit:
+            return None
+        message = (
+            "Limite de perda do dia atingido: perda de "
+            f"{status.loss_today:.2f} USDT no dia (limite de {status.limit:.2f} USDT). "
+            "Novas entradas bloqueadas até o fim do dia (UTC); posições abertas "
+            "continuam protegidas pelo stop."
+        )
+        self.logger.warning("Nova entrada bloqueada: %s", message)
+        return ExecutionResult(False, message)
+
     def _entry_fee_share(self, position: Position, quantity: float) -> float:
         """Parte dos custos de entrada que pertence à quantidade encerrada.
 
@@ -224,6 +265,25 @@ class ExecutionEngine:
         if entry_quantity <= 0 or entry_costs <= 0:
             return 0.0
         return entry_costs * min(1.0, quantity / entry_quantity)
+
+    def _recalc_unrealized_pnl(self) -> float:
+        """P&L não realizado agregado das posições ainda abertas (NF4).
+
+        Após um fechamento parcial, o unrealized guardado na carteira fica
+        defasado se for mantido como estava: ele ainda reflete a quantidade
+        anterior ao fechamento. Recalcula a partir das posições restantes e
+        do preço atual registrado de cada uma. Deve ser chamado depois de
+        gravar a posição atualizada no banco.
+        """
+        open_positions = [
+            item for item in self.db.get_all_positions() if item.status == "open"
+        ]
+        return sum(
+            self.wallet_manager._unrealized_for(
+                item, item.current_price or item.avg_entry_price
+            )
+            for item in open_positions
+        )
 
     def _build_demo_client(self, settings):
         """Cria o cliente da Binance usado para enviar ordens reais na Demo."""
@@ -273,6 +333,156 @@ class ExecutionEngine:
             )
         except (TypeError, ValueError, OSError):
             return ""
+
+    # ---------- idempotência e verificação de ordens (C3) ----------
+    @staticmethod
+    def _new_client_order_id() -> str:
+        """Id único por tentativa de ordem: "nxb" + 32 hex (35 caracteres).
+
+        Válido na Binance (só letras/números, até 36 caracteres). Cada
+        tentativa gera um id novo, então um reenvio nunca é confundido com
+        a tentativa anterior.
+        """
+        return "nxb" + uuid.uuid4().hex
+
+    @staticmethod
+    def _fill_is_usable(fill: dict) -> bool:
+        """True só se a ordem executou alguma coisa.
+
+        Aceita FILLED e PARTIALLY_FILLED com executed_qty > 0. Status
+        ausente (respostas antigas) mantém o comportamento legado
+        (vale executed_qty > 0). NEW/EXPIRED/CANCELED/REJECTED nunca valem.
+        """
+        status = str(fill.get("status") or "").upper()
+        executed = float(fill.get("executed_qty") or 0)
+        if status in ("FILLED", "PARTIALLY_FILLED", ""):
+            return executed > 0
+        return False
+
+    def _checked_fill(self, fill: dict, label: str) -> tuple[dict | None, str]:
+        """Valida o status do fill; parcial registra só o executado.
+
+        Retorna (fill, "") se utilizável, ou (None, mensagem) se a ordem
+        não executou nada — nesse caso nenhuma posição é criada.
+        """
+        status = str(fill.get("status") or "").upper()
+        if status == "PARTIALLY_FILLED" and float(fill.get("executed_qty") or 0) > 0:
+            self.logger.warning(
+                f"Ordem {label} parcialmente executada "
+                f"({fill['executed_qty']} executados); o restante continua vivo "
+                "na Binance e NÃO foi registrado como executado."
+            )
+            return fill, ""
+        if not self._fill_is_usable(fill):
+            return None, (
+                f"Ordem {label} não executou (status {status or 'desconhecido'}); "
+                "nenhuma posição foi criada."
+            )
+        return fill, ""
+
+    def _resolve_order_after_error(
+        self, client, symbol: str, client_order_id: str, base_asset: str, quote_asset: str
+    ) -> dict | None:
+        """Após falha/timeout no envio, verifica se a ordem executou na Binance.
+
+        Consulta pela clientOrderId e devolve o fill normalizado se a ordem
+        for encontrada, ou None se não for encontrada / não for possível
+        consultar. Nunca levanta exceção nem envia outra ordem.
+        """
+        if not client_order_id:
+            return None
+        get_order = getattr(client, "get_order", None)
+        if get_order is None:
+            return None
+        try:
+            result = get_order(symbol, client_order_id=client_order_id)
+        except Exception as exc:
+            self.logger.warning(
+                f"Falha ao consultar ordem {client_order_id} após erro de envio: {exc}"
+            )
+            return None
+        if not isinstance(result, dict) or not result.get("success"):
+            if isinstance(result, dict) and result.get("not_found"):
+                self.logger.info(
+                    f"Ordem {client_order_id} não encontrada na Binance após erro "
+                    "de envio: não executou."
+                )
+            else:
+                message = result.get("message") if isinstance(result, dict) else result
+                self.logger.warning(
+                    f"Não foi possível consultar a ordem {client_order_id} após "
+                    f"erro de envio: {message}"
+                )
+            return None
+        try:
+            return client.parse_order_fill(result["order"], base_asset, quote_asset)
+        except Exception as exc:
+            self.logger.warning(
+                f"Falha ao interpretar a ordem {client_order_id} consultada: {exc}"
+            )
+            return None
+
+    def _place_and_resolve_fill(
+        self, client, place_call, symbol: str, base_asset: str, quote_asset: str, label: str
+    ) -> tuple[dict | None, str]:
+        """Envia uma ordem com clientOrderId único e devolve (fill, erro).
+
+        ``place_call`` recebe o clientOrderId gerado e retorna o dict do
+        cliente. Se o envio falhar (timeout/rede), tenta resolver pela
+        clientOrderId antes de desistir: ordem executada vira sucesso com a
+        quantidade executada; ordem encontrada como NEW não gera segunda
+        ordem — o chamador só recebe a falha.
+        """
+        client_order_id = self._new_client_order_id()
+        try:
+            placed = place_call(client_order_id)
+        except Exception as exc:
+            placed = {"success": False, "message": str(exc)}
+        if placed.get("success"):
+            fill = client.parse_order_fill(
+                placed["order"], base_asset, quote_asset
+            )
+            fill["client_order_id"] = client_order_id
+            return self._checked_fill(fill, label)
+        fill = self._resolve_order_after_error(
+            client, symbol, client_order_id, base_asset, quote_asset
+        )
+        if fill is None:
+            return None, placed.get("message", f"Falha ao enviar ordem ({label}).")
+        fill["client_order_id"] = client_order_id
+        if self._fill_is_usable(fill):
+            self.logger.warning(
+                f"Ordem {label} {client_order_id} executou apesar do erro no "
+                f"envio; recuperada via consulta (status {fill.get('status')}, "
+                f"executado {fill.get('executed_qty')}). Nenhuma segunda ordem "
+                "foi enviada."
+            )
+            return self._checked_fill(fill, label)
+        return None, (
+            f"Ordem {label} encontrada na Binance com status "
+            f"{fill.get('status') or 'desconhecido'} e nada executado; nenhuma "
+            "segunda ordem foi enviada."
+        )
+
+    def _place_stop_market_with_retry(
+        self, client, symbol: str, side: str, stop_price: float, attempts: int = 2
+    ) -> dict:
+        """Envia STOP_MARKET com uma retentativa (NF9)."""
+        last: dict = {"success": False, "message": "stop não enviado"}
+        for attempt in range(attempts):
+            try:
+                result = client.place_stop_market(symbol, side, stop_price)
+            except Exception as exc:
+                result = {"success": False, "message": str(exc)}
+            if result.get("success"):
+                return result
+            last = result
+            if attempt + 1 < attempts:
+                self.logger.warning(
+                    f"Envio do stop falhou ({result.get('message')}); retentando "
+                    "uma vez."
+                )
+        return last
 
     def sync_wallet_from_demo(
         self,
@@ -346,6 +556,260 @@ class ExecutionEngine:
             self.logger.warning(f"Falha ao sincronizar carteira da Binance: {exc}")
             return None
 
+    # ---------- reconciliação local x Binance (NF2) ----------
+    def reconcile_futures_positions(self) -> dict:
+        """Reconcilia posições locais Futures com a Binance (NF2).
+
+        - Binance sem posição e local aberta: fecha a posição local SEM
+          enviar ordem (com o preço de marcação), para não ficar "aberta
+          para sempre" depois de um stop disparado ou fechamento manual.
+        - Divergência de lado/quantidade ou stop órfão/sem registro local:
+          só registra alerta no log — NUNCA opera automaticamente sobre ela.
+        - O P&L realizado da posição fechada pela reconciliação NÃO é
+          apurado (o preço exato de saída é desconhecido; só há o mark).
+        """
+        summary: dict = {
+            "product": "usdm_futures",
+            "checked_symbols": [],
+            "closed_locally": [],
+            "alerts": [],
+        }
+        try:
+            settings = self.db.load_settings()
+        except Exception:
+            return {**summary, "error": "não foi possível ler as settings"}
+        if (
+            settings.execution_mode != "demo"
+            or settings.execution_product != "usdm_futures"
+        ):
+            return {**summary, "skipped": True, "reason": "modo/produto diferente de Futures Demo"}
+        try:
+            client = self._build_futures_client(settings)
+        except Exception as exc:
+            return {**summary, "error": f"falha ao preparar cliente Futures: {exc}"}
+        if not client.is_configured():
+            return {**summary, "skipped": True, "reason": "cliente Futures não configurado"}
+
+        open_positions = [
+            p for p in self.db.get_all_positions() if p.status == "open"
+        ]
+        for symbol in sorted({p.symbol for p in open_positions}):
+            summary["checked_symbols"].append(symbol)
+            try:
+                result = client.get_position(symbol)
+            except Exception as exc:
+                message = f"Reconciliação Futures {symbol}: falha ao consultar posição: {exc}"
+                self.logger.warning(message)
+                summary["alerts"].append(message)
+                continue
+            if not result.get("success"):
+                message = (
+                    f"Reconciliação Futures {symbol}: não foi possível consultar "
+                    f"a posição ({result.get('message')})"
+                )
+                self.logger.warning(message)
+                summary["alerts"].append(message)
+                continue
+            data = result.get("data") or {}
+            try:
+                amount = float(data.get("positionAmt", 0) or 0)
+            except (TypeError, ValueError):
+                amount = 0.0
+            try:
+                mark_price = float(data.get("markPrice") or 0) or None
+            except (TypeError, ValueError):
+                mark_price = None
+            local = [p for p in open_positions if p.symbol == symbol]
+            if amount == 0:
+                for position in local:
+                    self._close_local_position_as_gone(position, mark_price, summary)
+                continue
+            binance_side = "long" if amount > 0 else "short"
+            for position in local:
+                if position.side != binance_side:
+                    message = (
+                        f"Divergência Futures {symbol}: posição local "
+                        f"#{position.id} é {position.side} e a Binance tem "
+                        f"{binance_side}; nenhuma ordem enviada."
+                    )
+                    self.logger.warning(message)
+                    summary["alerts"].append(message)
+                elif abs(abs(amount) - position.quantity) > max(
+                    1e-9, position.quantity * 0.001
+                ):
+                    message = (
+                        f"Divergência de quantidade Futures {symbol}: local "
+                        f"{position.quantity} x Binance {abs(amount)}; nenhuma "
+                        "ordem enviada."
+                    )
+                    self.logger.warning(message)
+                    summary["alerts"].append(message)
+            try:
+                stops = client.get_open_algo_orders(symbol)
+            except Exception as exc:
+                self.logger.warning(
+                    f"Reconciliação Futures {symbol}: falha ao consultar stops: {exc}"
+                )
+                continue
+            if not stops.get("success"):
+                self.logger.warning(
+                    f"Reconciliação Futures {symbol}: não foi possível consultar "
+                    f"os stops abertos ({stops.get('message')})"
+                )
+                continue
+            open_stop_ids = {
+                str(order.get("algoId") or order.get("orderId") or "")
+                for order in stops.get("orders") or []
+            }
+            open_stop_ids.discard("")
+            known_ids = {
+                str(p.exchange_stop_id) for p in local if p.exchange_stop_id
+            }
+            for algo_id in sorted(open_stop_ids - known_ids):
+                message = (
+                    f"Stop Futures {algo_id} aberto na Binance para {symbol} sem "
+                    "registro local; nenhuma ação automática."
+                )
+                self.logger.warning(message)
+                summary["alerts"].append(message)
+            for position in local:
+                if position.exchange_stop_id and (
+                    position.exchange_stop_id not in open_stop_ids
+                ):
+                    message = (
+                        f"Stop local {position.exchange_stop_id} da posição "
+                        f"#{position.id} ({symbol}) não está entre os stops "
+                        "abertos na Binance; pode ter disparado ou sido cancelado."
+                    )
+                    self.logger.warning(message)
+                    summary["alerts"].append(message)
+        return summary
+
+    def _close_local_position_as_gone(
+        self, position: Position, mark_price: float | None, summary: dict
+    ) -> None:
+        """Fecha localmente uma posição que a Binance não tem mais (NF2)."""
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        mark = mark_price or position.current_price
+        updated = Position(
+            **{
+                **position.__dict__,
+                "quantity": 0.0,
+                "current_price": mark,
+                "status": "closed",
+                "closed_at": now,
+            }
+        )
+        self.db.update_position(updated)
+        # Devolve a margem reservada na abertura (mesma fórmula do
+        # fechamento total Futures); o realizado fica inalterado porque o
+        # preço exato de saída é desconhecido.
+        margin = position.quantity * position.avg_entry_price + position.fees_paid
+        try:
+            self.wallet_manager.release_margin(margin, 0.0)
+        except Exception as exc:
+            self.logger.warning(
+                f"Reconciliação {position.symbol}: falha ao devolver margem da "
+                f"posição #{position.id}: {exc}"
+            )
+        message = (
+            f"Posição local #{position.id} ({position.symbol} {position.side}) "
+            "fechada pela reconciliação: a Binance não tem mais posição "
+            f"(mark {mark}); nenhuma ordem enviada; P&L realizado não apurado."
+        )
+        self.logger.warning(message)
+        summary["closed_locally"].append(
+            {"position_id": position.id, "symbol": position.symbol, "mark_price": mark}
+        )
+
+    def reconcile_spot_startup(self) -> dict:
+        """Reconciliação leve do Spot na inicialização (NF2).
+
+        Consulta ordens abertas e saldos e registra log de divergência se
+        houver ordem aberta na Binance ou saldo em BTC sem posição local
+        correspondente. Nunca fecha nada automaticamente.
+        """
+        summary: dict = {"product": "spot", "checked_symbols": [], "alerts": []}
+        try:
+            settings = self.db.load_settings()
+        except Exception:
+            return {**summary, "error": "não foi possível ler as settings"}
+        if (
+            settings.execution_mode != "demo"
+            or settings.execution_product == "usdm_futures"
+        ):
+            return {**summary, "skipped": True, "reason": "modo/produto diferente de Spot Demo"}
+        try:
+            client = self._build_demo_client(settings)
+        except Exception as exc:
+            return {**summary, "error": f"falha ao preparar cliente Demo: {exc}"}
+        if not client.is_configured():
+            return {**summary, "skipped": True, "reason": "cliente Demo não configurado"}
+
+        open_positions = [
+            p for p in self.db.get_all_positions() if p.status == "open"
+        ]
+        symbols = sorted({p.symbol for p in open_positions} | {"BTCUSDT"})
+        get_open_orders = getattr(client, "get_open_orders", None)
+        for symbol in symbols:
+            summary["checked_symbols"].append(symbol)
+            if get_open_orders is not None:
+                try:
+                    orders = get_open_orders(symbol)
+                except Exception as exc:
+                    orders = {"success": False, "message": str(exc)}
+                if orders.get("success") and orders.get("orders"):
+                    message = (
+                        f"Divergência Spot {symbol}: há "
+                        f"{len(orders['orders'])} ordem(ns) aberta(s) na Binance "
+                        "sem gestão local; nenhuma ação automática."
+                    )
+                    self.logger.warning(message)
+                    summary["alerts"].append(message)
+                elif not orders.get("success"):
+                    self.logger.warning(
+                        f"Reconciliação Spot {symbol}: não foi possível consultar "
+                        f"ordens abertas ({orders.get('message')})"
+                    )
+            base_asset = symbol[:-4] if symbol.upper().endswith("USDT") else symbol
+            try:
+                balances = client.get_balances((base_asset,))
+            except Exception as exc:
+                self.logger.warning(
+                    f"Reconciliação Spot {symbol}: falha ao consultar saldo: {exc}"
+                )
+                continue
+            if not balances.get("success"):
+                continue
+            free_base = float(
+                balances["data"].get(base_asset, {}).get("free", 0.0) or 0.0
+            )
+            local_long = next(
+                (
+                    p
+                    for p in open_positions
+                    if p.symbol == symbol and p.side == "long"
+                ),
+                None,
+            )
+            if free_base > 0 and local_long is None:
+                message = (
+                    f"Divergência Spot {symbol}: saldo de {free_base} {base_asset} "
+                    "na Binance sem posição long local correspondente; nenhuma "
+                    "ação automática."
+                )
+                self.logger.warning(message)
+                summary["alerts"].append(message)
+            elif local_long is not None and free_base <= 0:
+                message = (
+                    f"Divergência Spot {symbol}: posição long local aberta "
+                    f"(#{local_long.id}) mas saldo de {base_asset} zerado na "
+                    "Binance; nenhuma ação automática."
+                )
+                self.logger.warning(message)
+                summary["alerts"].append(message)
+        return summary
+
     def _execute_demo_buy(
         self,
         settings,
@@ -411,15 +875,22 @@ class ExecutionEngine:
                 f"< {rules['min_notional']:.2f}.",
             )
 
-        placed = client.place_market_buy(symbol, quote_amount)
-        if not placed.get("success"):
-            return ExecutionResult(False, placed.get("message", "Falha ao enviar ordem de compra."))
-
-        fill = client.parse_order_fill(
-            placed["order"], rules["base_asset"], rules["quote_asset"]
+        fill, error = self._place_and_resolve_fill(
+            client,
+            lambda coid: client.place_market_buy(
+                symbol, quote_amount, new_client_order_id=coid
+            ),
+            symbol,
+            rules["base_asset"],
+            rules["quote_asset"],
+            "compra Spot",
         )
-        if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
-            return ExecutionResult(False, f"{environment_label} não executou a ordem de compra.")
+        if fill is None:
+            return ExecutionResult(False, error)
+        if fill["avg_price"] <= 0:
+            return ExecutionResult(
+                False, f"{environment_label} executou a ordem, mas sem preço médio válido."
+            )
         # Arredonda para o step negociável: a posição precisa ser vendável
         # exatamente pela quantidade registrada.
         market_step = rules.get("market_step_size", rules["step_size"])
@@ -482,6 +953,7 @@ class ExecutionEngine:
             cost_breakdown={
                 "mode": "demo",
                 "order_id": fill["order_id"],
+                "client_order_id": fill.get("client_order_id", ""),
                 "executed_qty": fill["executed_qty"],
                 "quote_qty": fill["quote_qty"],
                 "base_commission": fill["base_commission"],
@@ -581,8 +1053,24 @@ class ExecutionEngine:
             fees_paid=new_fees,
         )
         self.db.update_position(updated_position)
-        released_margin = position.quantity * position.avg_entry_price + position.fees_paid if remaining <= 0 else quantity * position.avg_entry_price
-        self.wallet_manager.release_margin(released_margin, net_pnl)
+        # A margem devolvida é nocional da perna + taxa de entrada da perna.
+        # O net_pnl já desconta essa taxa de entrada, então devolver também
+        # position.fees_paid (todas as taxas) reembolsaria taxas (C4) e
+        # passar o realizado acumulado somaria o parcial duas vezes.
+        released_margin = (
+            position.quantity * position.avg_entry_price
+            + self._entry_fee_share(position, position.quantity)
+            if remaining <= 0
+            else quantity * position.avg_entry_price
+            + self._entry_fee_share(position, quantity)
+        )
+        if remaining <= 0:
+            self.wallet_manager.release_margin(released_margin, net_pnl)
+        else:
+            self.wallet_manager.release_margin(
+                released_margin, net_pnl,
+                unrealized_pnl=self._recalc_unrealized_pnl(),
+            )
         trade = Trade(
             id=0,
             position_id=position.id,
@@ -600,7 +1088,10 @@ class ExecutionEngine:
             cost_breakdown=cost_breakdown.to_dict() if cost_breakdown else "",
         )
         self.db.create_trade(trade)
-        self.sync_wallet_from_demo(price, realized_delta=net_pnl)
+        # C5: o release_margin acima já somou o net_pnl desta perna ao
+        # realizado. O sync só espelha o saldo livre da Binance; passar o
+        # realized_delta somaria o mesmo P&L uma segunda vez.
+        self.sync_wallet_from_demo(price)
         return ExecutionResult(
             success=True,
             message=f"Short local fechado ({environment_label}): {quantity} {symbol} @ {price:,.2f} | P&L: {net_pnl:.2f} USDT",
@@ -659,15 +1150,22 @@ class ExecutionEngine:
                 "A quantidade de venda está abaixo do mínimo negociável para ordens MARKET.",
             )
 
-        placed = client.place_market_sell(symbol, sell_qty)
-        if not placed.get("success"):
-            return ExecutionResult(False, placed.get("message", "Falha ao enviar ordem de venda."))
-
-        fill = client.parse_order_fill(
-            placed["order"], rules["base_asset"], rules["quote_asset"]
+        fill, error = self._place_and_resolve_fill(
+            client,
+            lambda coid: client.place_market_sell(
+                symbol, sell_qty, new_client_order_id=coid
+            ),
+            symbol,
+            rules["base_asset"],
+            rules["quote_asset"],
+            "venda Spot",
         )
-        if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
-            return ExecutionResult(False, f"{environment_label} não executou a ordem de venda.")
+        if fill is None:
+            return ExecutionResult(False, error)
+        if fill["avg_price"] <= 0:
+            return ExecutionResult(
+                False, f"{environment_label} executou a ordem, mas sem preço médio válido."
+            )
 
         avg_price = fill["avg_price"]
         gross_pnl = (avg_price - position.avg_entry_price) * fill["executed_qty"]
@@ -720,6 +1218,7 @@ class ExecutionEngine:
             cost_breakdown={
                 "mode": "demo",
                 "order_id": fill["order_id"],
+                "client_order_id": fill.get("client_order_id", ""),
                 "executed_qty": fill["executed_qty"],
                 "quote_qty": fill["quote_qty"],
                 "base_commission": fill["base_commission"],
@@ -737,6 +1236,112 @@ class ExecutionEngine:
                 f"{avg_price:,.2f} | P&L: {net_pnl:.2f} USDT (ordem {fill['order_id']})"
             ),
             position=self.db.get_position(position.id),
+            trade=trade,
+            wallet=self.db.load_wallet(),
+        )
+
+    def _record_unprotected_futures_position(
+        self,
+        settings,
+        strategy_id: str,
+        symbol: str,
+        side: str,
+        fill: dict,
+        remaining_qty: float,
+        stop_price: float,
+        reserved_margin: float,
+        label: str,
+    ) -> ExecutionResult:
+        """Registra localmente uma posição Futures viva na Binance, sem stop (NF3).
+
+        Usado quando o fechamento de segurança após falha de stop não foi
+        confirmado: a posição segue aberta (protegida só pelo stop local)
+        para o próximo ciclo tentar de novo. Ajusta a margem reservada ao
+        restante aberto. O P&L/taxas da parte eventualmente fechada não são
+        contabilizados aqui — ficam sinalizados no log crítico.
+        """
+        if remaining_qty <= 0:
+            self.wallet_manager.release_margin(reserved_margin, 0.0)
+            return ExecutionResult(
+                False,
+                "O stop não foi aceito e o fechamento de segurança não foi "
+                "confirmado como FILLED; nenhuma posição local foi registrada. "
+                "Verifique a posição manualmente na Binance Futures.",
+            )
+        executed = float(fill.get("executed_qty") or 0)
+        fee_share = (
+            fill["fee_quote"] * (remaining_qty / executed) if executed > 0 else 0.0
+        )
+        remaining_margin = remaining_qty * fill["avg_price"] + fee_share
+        excess = reserved_margin - remaining_margin
+        if excess > 0:
+            self.wallet_manager.release_margin(excess, 0.0)
+        now = self._order_time(fill.get("transact_time")) or datetime.now(
+            timezone.utc
+        ).isoformat(timespec="seconds")
+        position = Position(
+            id=0,
+            symbol=symbol,
+            side=side,
+            quantity=remaining_qty,
+            entry_price=fill["avg_price"],
+            avg_entry_price=fill["avg_price"],
+            current_price=fill["avg_price"],
+            stop_price=stop_price,
+            take_profit_price=0.0,
+            strategy_id=strategy_id,
+            status="open",
+            opened_at=now,
+            closed_at="",
+            realized_pnl=0.0,
+            fees_paid=fee_share,
+            exchange_stop_id="",
+        )
+        try:
+            position_id = self.db.create_position(position)
+            position = Position(**{**position.__dict__, "id": position_id})
+        except Exception as exc:
+            self.logger.exception("Posição Futures sem stop executada sem registro local")
+            return ExecutionResult(
+                False,
+                f"{label} executou a ordem {fill['order_id']}, o stop falhou e o "
+                f"fechamento de segurança não foi confirmado; o app não gravou a "
+                f"posição: {exc}. Feche manualmente na Binance Futures.",
+            )
+        trade = Trade(
+            id=0,
+            position_id=position_id,
+            symbol=symbol,
+            side="buy" if side == "long" else "sell",
+            quantity=remaining_qty,
+            price=fill["avg_price"],
+            fee=fee_share,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            total_cost=fee_share,
+            is_entry=True,
+            executed_at=now,
+            strategy_id=strategy_id,
+            cost_breakdown={
+                "mode": "futures_demo",
+                "order_id": fill["order_id"],
+                "client_order_id": fill.get("client_order_id", ""),
+                "note": "safety_close_unconfirmed",
+                "executed_qty": fill["executed_qty"],
+                "quote_qty": fill["quote_qty"],
+            },
+            exchange_order_id=f"futures:{fill['order_id']}",
+        )
+        self.db.create_trade(trade)
+        return ExecutionResult(
+            success=False,
+            message=(
+                f"O stop não foi aceito e o fechamento de segurança NÃO foi "
+                f"confirmado; {remaining_qty} {symbol} seguem abertos na Binance "
+                "SEM stop (posição registrada localmente, protegida só pelo stop "
+                "local)."
+            ),
+            position=position,
             trade=trade,
             wallet=self.db.load_wallet(),
         )
@@ -809,59 +1414,158 @@ class ExecutionEngine:
                 f"< {rules['min_notional']:.2f}.",
             )
 
+        # NF8: valida e reserva a margem ANTES de enviar a ordem (nocional +
+        # taxa estimada). Se a ordem falhar depois, a reserva é devolvida.
+        fee_estimate = notional * 0.001
+        required_margin = notional + fee_estimate
         wallet = self.db.load_wallet()
-        if wallet.available_balance < notional:
+        if wallet.available_balance < required_margin:
             return ExecutionResult(
                 False,
                 f"Saldo local insuficiente: {wallet.available_balance:.2f} USDT para "
-                f"{notional:.2f} USDT de margem.",
+                f"{required_margin:.2f} USDT (margem + taxa estimada).",
             )
+        try:
+            self.wallet_manager.reserve_margin(required_margin)
+        except ValueError as exc:
+            return ExecutionResult(
+                False, f"Saldo local insuficiente para reservar margem: {exc}"
+            )
+        reserved_margin = required_margin
 
         configured = client.ensure_account_configuration(symbol, leverage=1)
         if not configured.get("success"):
+            self.wallet_manager.release_margin(reserved_margin, 0.0)
             return ExecutionResult(False, configured.get("message", "Falha ao configurar a conta Futures."))
 
-        # Um stop antigo com closePosition poderia fechar a posição nova.
-        cleared = client.cancel_all_algo_orders(symbol)
-        if not cleared.get("success"):
-            return ExecutionResult(
-                False,
-                cleared.get("message", "Não foi possível limpar stops antigos do símbolo."),
-            )
+        # NF1: nunca cancela todos os stops do símbolo — isso removeria a
+        # proteção de outras posições/estratégias. Na abertura não há stop
+        # próprio para cancelar; nada é cancelado aqui.
+        self.logger.info(
+            f"Abertura Futures {symbol}: nenhum stop cancelado (só o stop da "
+            "própria posição é cancelado, quando existe)."
+        )
 
         order_side = "BUY" if side == "long" else "SELL"
         stop_side = "SELL" if side == "long" else "BUY"
-        placed = client.place_market_order(symbol, order_side, order_qty)
-        if not placed.get("success"):
-            return ExecutionResult(False, placed.get("message", "Falha ao enviar ordem a mercado."))
-        fill = client.parse_order_fill(
-            placed["order"], rules["base_asset"], rules["quote_asset"]
+        fill, error = self._place_and_resolve_fill(
+            client,
+            lambda coid: client.place_market_order(
+                symbol, order_side, order_qty, new_client_order_id=coid
+            ),
+            symbol,
+            rules["base_asset"],
+            rules["quote_asset"],
+            "abertura Futures",
         )
-        if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
-            return ExecutionResult(False, f"{label} não executou a ordem.")
+        if fill is None:
+            self.wallet_manager.release_margin(reserved_margin, 0.0)
+            return ExecutionResult(False, error)
+        if fill["avg_price"] <= 0:
+            self.wallet_manager.release_margin(reserved_margin, 0.0)
+            return ExecutionResult(
+                False, f"{label} executou a ordem, mas sem preço médio válido."
+            )
         filled_qty = self._round_qty(
             fill["executed_qty"], rules.get("market_step_size", rules["step_size"])
         )
         if filled_qty <= 0:
+            self.wallet_manager.release_margin(reserved_margin, 0.0)
             return ExecutionResult(False, "Quantidade executada inválida.")
 
+        # Ajusta a reserva ao que de fato executou (parcial executa menos).
+        actual_margin = filled_qty * fill["avg_price"] + fill["fee_quote"]
+        margin_delta = reserved_margin - actual_margin
+        if margin_delta > 0:
+            self.wallet_manager.release_margin(margin_delta, 0.0)
+        elif margin_delta < 0:
+            try:
+                self.wallet_manager.reserve_margin(-margin_delta)
+            except ValueError as exc:
+                self.logger.error(
+                    f"Margem real da abertura Futures ({actual_margin:.2f}) excedeu "
+                    f"a reserva ({reserved_margin:.2f}): {exc}"
+                )
+        reserved_margin = actual_margin
+
         stop_price = self._round_price(stop_price, rules["tick_size"])
-        stop = client.place_stop_market(symbol, stop_side, stop_price)
+        stop = self._place_stop_market_with_retry(
+            client, symbol, stop_side, stop_price
+        )
         if not stop.get("success"):
             close_side = "SELL" if side == "long" else "BUY"
-            closed = client.place_market_order(
-                symbol, close_side, filled_qty, reduce_only=True
-            )
+            close_client_order_id = self._new_client_order_id()
+            try:
+                closed = client.place_market_order(
+                    symbol,
+                    close_side,
+                    filled_qty,
+                    reduce_only=True,
+                    new_client_order_id=close_client_order_id,
+                )
+            except Exception as exc:
+                closed = {"success": False, "message": str(exc)}
+            close_fill = None
             if closed.get("success"):
+                close_fill = client.parse_order_fill(
+                    closed["order"], rules["base_asset"], rules["quote_asset"]
+                )
+                close_fill["client_order_id"] = close_client_order_id
+            else:
+                # NF3: o fechamento pode ter executado apesar do erro.
+                close_fill = self._resolve_order_after_error(
+                    client,
+                    symbol,
+                    close_client_order_id,
+                    rules["base_asset"],
+                    rules["quote_asset"],
+                )
+            close_confirmed = (
+                close_fill is not None
+                and self._fill_is_usable(close_fill)
+                and str(close_fill.get("status") or "").upper() == "FILLED"
+                and float(close_fill.get("executed_qty") or 0) >= filled_qty - 1e-9
+            )
+            if close_confirmed:
+                self.wallet_manager.release_margin(reserved_margin, 0.0)
                 return ExecutionResult(
                     False,
                     f"O stop não foi aceito ({stop.get('message')}); a posição foi "
                     "fechada por segurança.",
                 )
-            return ExecutionResult(
-                False,
-                f"O stop não foi aceito ({stop.get('message')}) e a posição NÃO pôde "
-                "ser fechada automaticamente. Feche manualmente na Binance Futures.",
+            # NF3: fill do fechamento de segurança NÃO confirmado — a posição
+            # (toda ou o restante, se parcial) continua viva na Binance, sem
+            # stop. Registra a posição local aberta para o próximo ciclo
+            # tentar de novo (stop local + reconciliação), sem marcá-la
+            # como fechada.
+            executed_close = (
+                float(close_fill.get("executed_qty") or 0)
+                if close_fill is not None and self._fill_is_usable(close_fill)
+                else 0.0
+            )
+            remaining_qty = self._round_qty(
+                max(0.0, filled_qty - executed_close),
+                rules.get("market_step_size", rules["step_size"]),
+            )
+            self.logger.error(
+                f"CRÍTICO (NF3): stop da abertura Futures {symbol} recusado e o "
+                f"fechamento de segurança NÃO foi confirmado (ordem de fechamento "
+                f"{close_client_order_id}, status "
+                f"{close_fill.get('status') if close_fill else 'desconhecido'}). "
+                f"Restam {remaining_qty} {symbol} abertos na Binance SEM stop. A "
+                "posição foi registrada localmente como aberta; feche-a ou "
+                "reponha o stop manualmente se o próximo ciclo não resolver."
+            )
+            return self._record_unprotected_futures_position(
+                settings,
+                strategy_id,
+                symbol,
+                side,
+                fill,
+                remaining_qty,
+                stop_price,
+                reserved_margin,
+                label,
             )
 
         stop_order = stop.get("order", {})
@@ -915,6 +1619,7 @@ class ExecutionEngine:
             cost_breakdown={
                 "mode": "futures_demo",
                 "order_id": fill["order_id"],
+                "client_order_id": fill.get("client_order_id", ""),
                 "stop_id": stop_id,
                 "executed_qty": fill["executed_qty"],
                 "quote_qty": fill["quote_qty"],
@@ -922,7 +1627,8 @@ class ExecutionEngine:
             exchange_order_id=f"futures:{fill['order_id']}",
         )
         self.db.create_trade(trade)
-        self.wallet_manager.reserve_margin(notional + fill["fee_quote"])
+        # NF8: a margem já foi reservada antes da ordem (e ajustada ao fill);
+        # nada a reservar aqui.
 
         return ExecutionResult(
             success=True,
@@ -935,6 +1641,28 @@ class ExecutionEngine:
             trade=trade,
             wallet=self.db.load_wallet(),
         )
+
+    def _cancel_own_futures_stop(self, client, position: Position) -> tuple[bool, str]:
+        """Cancela SÓ o stop da própria posição (NF1), com uma retentativa.
+
+        Retorna (True, "") se não havia stop registrado ou se o cancelamento
+        foi confirmado; (False, mensagem) caso contrário. Nunca cancela os
+        stops de outras posições no mesmo símbolo.
+        """
+        if not position.exchange_stop_id:
+            return True, ""
+        last: dict = {"success": False, "message": "cancelamento não enviado"}
+        for _attempt in range(2):
+            try:
+                result = client.cancel_algo_order(
+                    position.symbol, position.exchange_stop_id
+                )
+            except Exception as exc:
+                result = {"success": False, "message": str(exc)}
+            if result.get("success"):
+                return True, ""
+            last = result
+        return False, str(last.get("message", ""))
 
     def _execute_futures_close(
         self,
@@ -976,24 +1704,51 @@ class ExecutionEngine:
                 False, "A quantidade de fechamento está abaixo do mínimo negociável."
             )
 
-        cleared = client.cancel_all_algo_orders(position.symbol)
-        if not cleared.get("success"):
-            self.logger.warning(
-                f"Falha ao cancelar stops antigos de {position.symbol}: "
-                f"{cleared.get('message')}"
+        will_close_all = close_qty >= position.quantity - 1e-9
+        if will_close_all:
+            # NF1: cancela SÓ o stop desta posição. Se não houver id
+            # registrado, nada é cancelado.
+            cancelled, cancel_error = self._cancel_own_futures_stop(client, position)
+            if not cancelled:
+                self.logger.warning(
+                    f"Não foi possível cancelar o stop {position.exchange_stop_id} "
+                    f"de {position.symbol} antes do fechamento total "
+                    f"({cancel_error}); o fechamento continua."
+                )
+            elif position.exchange_stop_id:
+                self.logger.info(
+                    f"Stop próprio {position.exchange_stop_id} de {position.symbol} "
+                    "cancelado para o fechamento total."
+                )
+        else:
+            # Fechamento parcial: o stop antigo fica até o novo ser colocado,
+            # para a posição nunca ficar sem proteção (NF9).
+            self.logger.info(
+                f"Fechamento parcial de {position.symbol}: o stop antigo só será "
+                "cancelado depois que o novo for aceito."
             )
 
         close_side = "SELL" if position.side == "long" else "BUY"
-        placed = client.place_market_order(
-            position.symbol, close_side, close_qty, reduce_only=True
+        fill, error = self._place_and_resolve_fill(
+            client,
+            lambda coid: client.place_market_order(
+                position.symbol,
+                close_side,
+                close_qty,
+                reduce_only=True,
+                new_client_order_id=coid,
+            ),
+            position.symbol,
+            rules["base_asset"],
+            rules["quote_asset"],
+            "fechamento Futures",
         )
-        if not placed.get("success"):
-            return ExecutionResult(False, placed.get("message", "Falha ao enviar ordem de fechamento."))
-        fill = client.parse_order_fill(
-            placed["order"], rules["base_asset"], rules["quote_asset"]
-        )
-        if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
-            return ExecutionResult(False, f"{label} não executou o fechamento.")
+        if fill is None:
+            return ExecutionResult(False, error)
+        if fill["avg_price"] <= 0:
+            return ExecutionResult(
+                False, f"{label} executou o fechamento, mas sem preço médio válido."
+            )
 
         avg_price = fill["avg_price"]
         gross_pnl = (
@@ -1010,25 +1765,47 @@ class ExecutionEngine:
         if remaining < rules["step_size"] or remaining <= 0:
             remaining = 0.0
 
-        # O fechamento cancela o stop antigo; se sobrar posição, recoloca a proteção.
+        # Se sobrar posição, recoloca a proteção; o stop antigo só é
+        # cancelado depois que o novo for aceito.
         stop_id = "" if remaining <= 0 else position.exchange_stop_id
+        partial_stop_failed = ""
         if remaining > 0:
             stop_side = "SELL" if position.side == "long" else "BUY"
             stop_price = self._round_price(position.stop_price, rules["tick_size"])
-            replaced = client.place_stop_market(
-                position.symbol, stop_side, stop_price
+            replaced = self._place_stop_market_with_retry(
+                client, position.symbol, stop_side, stop_price
             )
             if replaced.get("success"):
                 stop_order = replaced.get("order", {})
                 stop_id = str(
                     stop_order.get("algoId") or stop_order.get("orderId") or ""
                 )
-            else:
-                self.logger.warning(
-                    f"Fechamento parcial de {position.symbol}: stop não reposto na "
-                    f"Futures ({replaced.get('message')}). O stop local continua valendo."
+                cancelled, cancel_error = self._cancel_own_futures_stop(
+                    client, position
                 )
-                stop_id = ""
+                if not cancelled:
+                    self.logger.error(
+                        f"Fechamento parcial de {position.symbol}: o novo stop "
+                        f"{stop_id} foi criado, mas o stop antigo "
+                        f"{position.exchange_stop_id} não pôde ser cancelado "
+                        f"({cancel_error}); dois stops closePosition podem "
+                        "coexistir. Verifique manualmente na Binance."
+                    )
+            else:
+                # NF9: o fechamento parcial JÁ executou e precisa ficar
+                # registrado, mas NÃO é sucesso: o stop não foi reposto e a
+                # posição restante segue protegida só pelo stop antigo (que
+                # não foi cancelado) e pelo stop local.
+                partial_stop_failed = (
+                    f"Fechamento parcial de {position.symbol} executado "
+                    f"({fill['executed_qty']} @ {avg_price:,.2f}), mas o stop NÃO "
+                    f"foi reposto na Binance ({replaced.get('message')}); a "
+                    "posição restante continua protegida pelo stop antigo "
+                    f"{position.exchange_stop_id or 'sem id registrado'} e pelo "
+                    "stop local."
+                )
+                self.logger.error(partial_stop_failed)
+                stop_id = position.exchange_stop_id
         now = self._order_time(fill.get("transact_time")) or datetime.now(
             timezone.utc
         ).isoformat(timespec="seconds")
@@ -1051,12 +1828,22 @@ class ExecutionEngine:
             exchange_stop_id=stop_id,
         )
         self.db.update_position(updated)
+        # Ver _execute_demo_buy_to_close_short: devolve-se nocional da perna
+        # + taxa de entrada da perna, nunca position.fees_paid (C4/NF17).
         released_margin = (
-            position.quantity * position.avg_entry_price + position.fees_paid
+            position.quantity * position.avg_entry_price
+            + self._entry_fee_share(position, position.quantity)
             if remaining <= 0
             else fill["executed_qty"] * position.avg_entry_price
+            + self._entry_fee_share(position, fill["executed_qty"])
         )
-        self.wallet_manager.release_margin(released_margin, net_pnl)
+        if remaining <= 0:
+            self.wallet_manager.release_margin(released_margin, net_pnl)
+        else:
+            self.wallet_manager.release_margin(
+                released_margin, net_pnl,
+                unrealized_pnl=self._recalc_unrealized_pnl(),
+            )
 
         trade = Trade(
             id=0,
@@ -1075,12 +1862,21 @@ class ExecutionEngine:
             cost_breakdown={
                 "mode": "futures_demo",
                 "order_id": fill["order_id"],
+                "client_order_id": fill.get("client_order_id", ""),
                 "executed_qty": fill["executed_qty"],
                 "quote_qty": fill["quote_qty"],
             },
             exchange_order_id=f"futures:{fill['order_id']}",
         )
         self.db.create_trade(trade)
+        if partial_stop_failed:
+            return ExecutionResult(
+                success=False,
+                message=partial_stop_failed,
+                position=self.db.get_position(position.id),
+                trade=trade,
+                wallet=self.db.load_wallet(),
+            )
         return ExecutionResult(
             success=True,
             message=(
@@ -1126,6 +1922,12 @@ class ExecutionEngine:
             )
 
         settings = self.db.load_settings()
+        # Trava do dia: só bloqueia ABERTURA (position is None). Fechar um
+        # short aberto nunca passa por aqui.
+        if position is None:
+            blocked = self._daily_loss_block(settings)
+            if blocked is not None:
+                return blocked
         if settings.execution_mode == "demo":
             if settings.execution_product == "usdm_futures":
                 if position and position.side == "short":
@@ -1331,12 +2133,22 @@ class ExecutionEngine:
             fees_paid=new_fees,
         )
         self.db.update_position(updated_position)
+        # Ver _execute_demo_buy_to_close_short: devolve-se nocional da perna
+        # + taxa de entrada da perna, nunca position.fees_paid (C4/NF17).
         released_margin = (
-            position.quantity * position.avg_entry_price + position.fees_paid
+            position.quantity * position.avg_entry_price
+            + self._entry_fee_share(position, position.quantity)
             if remaining <= 0
             else quantity * position.avg_entry_price
+            + self._entry_fee_share(position, quantity)
         )
-        self.wallet_manager.release_margin(released_margin, net_pnl)
+        if remaining <= 0:
+            self.wallet_manager.release_margin(released_margin, net_pnl)
+        else:
+            self.wallet_manager.release_margin(
+                released_margin, net_pnl,
+                unrealized_pnl=self._recalc_unrealized_pnl(),
+            )
         trade = Trade(
             id=0,
             position_id=position.id,
@@ -1393,6 +2205,11 @@ class ExecutionEngine:
                     )
                 if position and position.side == "short":
                     return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
+                # Trava do dia: só bloqueia a ABERTURA de short. Fechar um
+                # long aberto (acima) nunca passa por aqui.
+                blocked = self._daily_loss_block(settings)
+                if blocked is not None:
+                    return blocked
                 return self._execute_futures_open(
                     settings,
                     strategy_id,
@@ -1422,6 +2239,11 @@ class ExecutionEngine:
                 False,
                 "Operação recusada: em uma entrada short, o stop precisa ficar acima do preço.",
             )
+        # Trava do dia: só bloqueia a ABERTURA de short. Fechar um long
+        # aberto (acima) nunca passa por aqui.
+        blocked = self._daily_loss_block(settings)
+        if blocked is not None:
+            return blocked
         return self._open_simulated_short(
             strategy_id, symbol, price, quantity, stop_price, is_maker
         )
@@ -1598,8 +2420,15 @@ class ExecutionEngine:
                 fees_paid=new_fees,
             )
             self.db.update_position(updated_position)
-            reserved_margin = position.quantity * position.avg_entry_price + position.fees_paid
-            self.wallet_manager.release_margin(reserved_margin, new_realized)
+            # C4: devolve-se nocional + taxa de entrada desta perna e passa-se
+            # SÓ o net_pnl da perna. Devolver position.fees_paid (todas as
+            # taxas) reembolsaria taxas, e passar new_realized (acumulado)
+            # somaria o P&L parcial duas vezes à carteira.
+            reserved_margin = (
+                position.quantity * position.avg_entry_price
+                + self._entry_fee_share(position, position.quantity)
+            )
+            self.wallet_manager.release_margin(reserved_margin, net_pnl)
         else:
             updated_position = Position(
                 id=position.id,
@@ -1619,8 +2448,17 @@ class ExecutionEngine:
                 fees_paid=new_fees,
             )
             self.db.update_position(updated_position)
-            released_margin = quantity * position.avg_entry_price
-            self.wallet_manager.release_margin(released_margin, net_pnl)
+            # NF17: a perna devolve nocional + taxa de entrada proporcional;
+            # o net_pnl já desconta essa taxa, então devolver só o nocional
+            # a descontaria duas vezes do caixa. NF4: recalcula o unrealized
+            # das posições restantes (a quantidade mudou).
+            released_margin = quantity * position.avg_entry_price + self._entry_fee_share(
+                position, quantity
+            )
+            self.wallet_manager.release_margin(
+                released_margin, net_pnl,
+                unrealized_pnl=self._recalc_unrealized_pnl(),
+            )
 
         trade = Trade(
             id=0,
@@ -1704,14 +2542,49 @@ class ExecutionEngine:
             order = created.get("order", {})
             new_stop_id = str(order.get("algoId") or order.get("orderId") or "")
             if position.exchange_stop_id:
-                cancelled = client.cancel_algo_order(
-                    position.symbol, position.exchange_stop_id
+                # NF10: o cancelamento do stop antigo é retentado uma vez;
+                # se persistir, o trailing NÃO é dado como aplicado — tenta
+                # desfazer o stop novo para voltar ao estado anterior.
+                cancelled, cancel_error = self._cancel_own_futures_stop(
+                    client, position
                 )
-                if not cancelled.get("success"):
-                    self.logger.warning(
-                        f"Novo stop {new_stop_id} criado, mas o stop antigo "
-                        f"{position.exchange_stop_id} não foi cancelado: "
-                        f"{cancelled.get('message')}"
+                if not cancelled:
+                    rollback_ok = False
+                    if new_stop_id:
+                        try:
+                            rollback = client.cancel_algo_order(
+                                position.symbol, new_stop_id
+                            )
+                            rollback_ok = bool(rollback.get("success"))
+                        except Exception:
+                            rollback_ok = False
+                    if rollback_ok:
+                        self.logger.error(
+                            f"Trailing stop NÃO aplicado: o stop antigo "
+                            f"{position.exchange_stop_id} não pôde ser cancelado "
+                            f"({cancel_error}); o novo stop {new_stop_id} foi "
+                            "desfeito e o stop antigo continua valendo."
+                        )
+                        return (
+                            False,
+                            "O stop antigo não pôde ser cancelado; o trailing "
+                            "não foi aplicado.",
+                            new_stop,
+                            "",
+                        )
+                    self.logger.error(
+                        f"Trailing stop NÃO aplicado com segurança: o stop antigo "
+                        f"{position.exchange_stop_id} não pôde ser cancelado "
+                        f"({cancel_error}) e o novo stop {new_stop_id} também não "
+                        "pôde ser desfeito; dois stops closePosition podem "
+                        "coexistir. Verifique manualmente na Binance."
+                    )
+                    return (
+                        False,
+                        "O stop antigo não pôde ser cancelado; o trailing não "
+                        "foi aplicado com segurança.",
+                        new_stop,
+                        new_stop_id,
                     )
             return True, "", new_stop, new_stop_id
         except Exception as exc:
