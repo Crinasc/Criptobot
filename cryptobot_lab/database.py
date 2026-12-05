@@ -19,21 +19,12 @@ class Settings:
     binance_connected: bool = False
     binance_last_checked_at: str = ""
     binance_environment: str = "demo"
-    # Legado do Spot (sem uso desde a remoção do Spot): as chaves Testnet
-    # Spot não servem para o Futures Testnet, que tem chaves próprias
-    # (futures_api_key/secret). Os campos ficam no banco para não quebrar
-    # bancos antigos, mas nada mais os lê ou escreve.
-    binance_testnet_api_key: str = ""
-    binance_testnet_api_secret: str = ""
-    binance_testnet_connected: bool = False
-    binance_testnet_last_checked_at: str = ""
     # "simulated": opera só na carteira local. "demo": envia ordens MARKET
     # para o ambiente de teste ativo (Binance Demo ou Testnet).
     execution_mode: str = "simulated"
     # Bot mestre ligado/desligado
     bot_enabled: bool = False
     binance_can_trade: bool = False
-    binance_testnet_can_trade: bool = False
     execution_product: str = "usdm_futures"
     futures_api_key: str = ""
     futures_api_secret: str = ""
@@ -75,8 +66,6 @@ class Settings:
             raise ValueError("Status de conexão inválido.")
         if not isinstance(self.binance_can_trade, bool):
             raise ValueError("Permissão de negociação Binance inválida.")
-        if not isinstance(self.binance_testnet_can_trade, bool):
-            raise ValueError("Permissão de negociação Testnet inválida.")
         if not isinstance(self.futures_connected, bool):
             raise ValueError("Status de conexão Futures inválido.")
         if not isinstance(self.futures_can_trade, bool):
@@ -98,18 +87,6 @@ class Settings:
         if self.binance_can_trade and not self.binance_connected:
             raise ValueError("A permissão de negociação exige uma conexão validada.")
         
-        testnet_key = self.binance_testnet_api_key.strip()
-        testnet_secret = self.binance_testnet_api_secret.strip()
-        if bool(testnet_key) != bool(testnet_secret):
-            raise ValueError("Preencha Testnet API Key e Testnet API Secret juntos, ou deixe ambos vazios.")
-        if testnet_key and len(testnet_key) < 20:
-            raise ValueError("Testnet API Key deve ter pelo menos 20 caracteres.")
-        if testnet_secret and len(testnet_secret) < 20:
-            raise ValueError("Testnet API Secret deve ter pelo menos 20 caracteres.")
-        if not testnet_key and self.binance_testnet_connected:
-            raise ValueError("Não é possível marcar Testnet como conectado sem chaves configuradas.")
-        if self.binance_testnet_can_trade and not self.binance_testnet_connected:
-            raise ValueError("A permissão de negociação Testnet exige uma conexão validada.")
         futures_key = self.futures_api_key.strip()
         futures_secret = self.futures_api_secret.strip()
         if bool(futures_key) != bool(futures_secret):
@@ -261,11 +238,6 @@ class Database:
                     binance_can_trade INTEGER NOT NULL DEFAULT 0,
                     binance_last_checked_at TEXT NOT NULL DEFAULT '',
                     binance_environment TEXT NOT NULL DEFAULT 'demo',
-                    binance_testnet_api_key TEXT NOT NULL DEFAULT '',
-                    binance_testnet_api_secret TEXT NOT NULL DEFAULT '',
-                    binance_testnet_connected INTEGER NOT NULL DEFAULT 0,
-                    binance_testnet_can_trade INTEGER NOT NULL DEFAULT 0,
-                    binance_testnet_last_checked_at TEXT NOT NULL DEFAULT '',
                     execution_mode TEXT NOT NULL DEFAULT 'simulated',
                     bot_enabled INTEGER NOT NULL DEFAULT 0,
                     execution_product TEXT NOT NULL DEFAULT 'usdm_futures',
@@ -287,11 +259,6 @@ class Database:
                 "binance_can_trade": "INTEGER NOT NULL DEFAULT 0",
                 "binance_last_checked_at": "TEXT NOT NULL DEFAULT ''",
                 "binance_environment": "TEXT NOT NULL DEFAULT 'demo'",
-                "binance_testnet_api_key": "TEXT NOT NULL DEFAULT ''",
-                "binance_testnet_api_secret": "TEXT NOT NULL DEFAULT ''",
-                "binance_testnet_connected": "INTEGER NOT NULL DEFAULT 0",
-                "binance_testnet_can_trade": "INTEGER NOT NULL DEFAULT 0",
-                "binance_testnet_last_checked_at": "TEXT NOT NULL DEFAULT ''",
                 "execution_mode": "TEXT NOT NULL DEFAULT 'simulated'",
                 "bot_enabled": "INTEGER NOT NULL DEFAULT 0",
                 "strategies_seeded": "INTEGER NOT NULL DEFAULT 0",
@@ -622,11 +589,6 @@ class Database:
             binance_can_trade=bool(row["binance_can_trade"]) if "binance_can_trade" in keys else False,
             binance_last_checked_at=row["binance_last_checked_at"] if "binance_last_checked_at" in keys else "",
             binance_environment=row["binance_environment"] if "binance_environment" in keys else "demo",
-            binance_testnet_api_key=row["binance_testnet_api_key"] if "binance_testnet_api_key" in keys else "",
-            binance_testnet_api_secret=row["binance_testnet_api_secret"] if "binance_testnet_api_secret" in keys else "",
-            binance_testnet_connected=bool(row["binance_testnet_connected"]) if "binance_testnet_connected" in keys else False,
-            binance_testnet_can_trade=bool(row["binance_testnet_can_trade"]) if "binance_testnet_can_trade" in keys else False,
-            binance_testnet_last_checked_at=row["binance_testnet_last_checked_at"] if "binance_testnet_last_checked_at" in keys else "",
             execution_mode=row["execution_mode"] if "execution_mode" in keys else "simulated",
             bot_enabled=bool(row["bot_enabled"]) if "bot_enabled" in keys else False,
             execution_product=row["execution_product"] if "execution_product" in keys else "usdm_futures",
@@ -645,15 +607,12 @@ class Database:
         settings.validate()
         clean_key = settings.binance_api_key.strip()
         clean_secret = settings.binance_api_secret.strip()
-        clean_testnet_key = settings.binance_testnet_api_key.strip()
-        clean_testnet_secret = settings.binance_testnet_api_secret.strip()
         clean_futures_key = settings.futures_api_key.strip()
         clean_futures_secret = settings.futures_api_secret.strip()
         with self.connection() as connection:
             current = connection.execute(
                 """SELECT binance_environment, execution_mode, execution_product,
                           binance_api_key, binance_api_secret,
-                          binance_testnet_api_key, binance_testnet_api_secret,
                           futures_api_key, futures_api_secret
                    FROM settings WHERE id = 1"""
             ).fetchone()
@@ -666,8 +625,6 @@ class Database:
                 settings.execution_product,
                 clean_key,
                 clean_secret,
-                clean_testnet_key,
-                clean_testnet_secret,
                 clean_futures_key,
                 clean_futures_secret,
             )
@@ -693,11 +650,6 @@ class Database:
                        binance_can_trade = ?,
                        binance_last_checked_at = ?,
                        binance_environment = ?,
-                       binance_testnet_api_key = ?,
-                       binance_testnet_api_secret = ?,
-                       binance_testnet_connected = ?,
-                       binance_testnet_can_trade = ?,
-                       binance_testnet_last_checked_at = ?,
                         execution_mode = ?,
                         bot_enabled = ?,
                         execution_product = ?,
@@ -716,11 +668,6 @@ class Database:
                     1 if settings.binance_can_trade else 0,
                     settings.binance_last_checked_at.strip(),
                     settings.binance_environment,
-                    clean_testnet_key,
-                    clean_testnet_secret,
-                    1 if settings.binance_testnet_connected else 0,
-                    1 if settings.binance_testnet_can_trade else 0,
-                    settings.binance_testnet_last_checked_at.strip(),
                     settings.execution_mode,
                     1 if settings.bot_enabled else 0,
                     settings.execution_product,

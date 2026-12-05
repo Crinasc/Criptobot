@@ -990,7 +990,7 @@ def run_background_engine(db_path: str, poll_interval: int = 10):
     db.initialize()
     settings = db.load_settings()
 
-    if not settings.binance_api_key and not settings.binance_testnet_api_key:
+    if not settings.effective_futures_api_key:
         logger.error("Nenhuma chave API configurada. Configure na UI primeiro.")
         return
 
