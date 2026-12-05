@@ -692,15 +692,6 @@ class BinanceFuturesClient:
         except Exception as exc:
             return self._error_result(exc, "cancelar stop")
 
-    def cancel_all_algo_orders(self, symbol: str) -> dict[str, Any]:
-        try:
-            self._signed_request(
-                self.client.futures_cancel_all_algo_open_orders, symbol=symbol
-            )
-            return {"success": True}
-        except Exception as exc:
-            return self._error_result(exc, "cancelar stops")
-
     def get_open_algo_orders(self, symbol: str) -> dict[str, Any]:
         try:
             orders = self._signed_request(

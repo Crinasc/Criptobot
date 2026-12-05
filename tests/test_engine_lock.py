@@ -34,7 +34,6 @@ def _position(strategy_id: str, symbol: str = "BTCUSDT") -> Position:
         avg_entry_price=50000.0,
         current_price=50000.0,
         stop_price=49000.0,
-        take_profit_price=0.0,
         strategy_id=strategy_id,
         status="open",
         opened_at="",

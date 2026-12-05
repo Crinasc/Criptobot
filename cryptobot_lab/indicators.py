@@ -583,7 +583,3 @@ class Indicators:
             "donchian_lower": self.donchian.lower if self.donchian else None,
             "volume_ma": self.volume_ma.get_last() if self.volume_ma else None,
         }
-
-    def get_candles(self, count: int) -> list[Candle]:
-        """Retorna últimos N candles fechados."""
-        return list(self.candles)[-count:] if self.candles else []

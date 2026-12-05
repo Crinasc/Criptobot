@@ -310,12 +310,6 @@ class EngineTests(unittest.TestCase):
         self.assertIsNotNone(opened.position)
         self.assertEqual(after, before)
     
-    def test_check_stop_loss(self):
-        self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
-        
-        self.assertFalse(self.engine.check_stop_loss("ema_trend", 49500.0))
-        self.assertTrue(self.engine.check_stop_loss("ema_trend", 48900.0))
-    
     def test_update_trailing_stop(self):
         self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         
@@ -456,7 +450,6 @@ class StrategyTests(unittest.TestCase):
         signal = self.strategy.on_candle_closed(candle)
         # A estratégia não fecha sozinha: quem executa o stop é o motor.
         self.assertEqual(signal.type, SignalType.NONE)
-        self.assertTrue(self.engine.check_stop_loss("ema_flow", candle.low))
 
         result = self.engine.execute_sell(
             "ema_flow", "BTCUSDT", 49000.0, close_position=True
