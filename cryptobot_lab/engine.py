@@ -557,22 +557,87 @@ class ExecutionEngine:
             return None
 
     # ---------- reconciliação local x Binance (NF2) ----------
+    # Posições externas ("Binance como fonte da verdade"):
+    # uma posição que existe na Binance sem registro local é IMPORTADA com
+    # strategy_id="binance" e cost_breakdown {"source": "binance",
+    # "external": True}. Ela é um FATO vindo da corretora, não um plano
+    # local: nenhuma estratégia a gerencia (não existe estratégia com id
+    # "binance"), ela nunca herda stop nem motivo de entrada de estratégia,
+    # e o stop registrado é só o que a Binance já tem aberto (ou 0.0, sem
+    # stop, no Spot). O preço de entrada do Futures é o entryPrice real da
+    # Binance; no Spot manual ele é ESTIMADO a partir do último fill de
+    # compra e marcado como estimado no evento. A carteira local continua
+    # sendo a contabilidade (nunca é sobrescrita pela reconciliação); o
+    # saldo da Binance é comparado e divergências viram alerta + evento.
+
+    def _record_reconcile_event(self, description: str) -> None:
+        """Registra a correção/divergência em app_events (visível no app).
+
+        Usa o Database._event já existente, sem mudar o schema. Uma falha
+        ao registrar nunca quebra a reconciliação: só vira warning no log.
+        """
+        try:
+            with self.db.connection() as connection:
+                Database._event(connection, "Reconciliação", description)
+        except Exception as exc:  # pragma: no cover - falha de escrita
+            self.logger.warning(
+                "Falha ao registrar evento de reconciliação: %s", exc
+            )
+
+    def _reconcile_alert(self, summary: dict, message: str) -> None:
+        """Alerta de reconciliação: log + resumo + registro em app_events."""
+        self.logger.warning(message)
+        summary["alerts"].append(message)
+        self._record_reconcile_event(message)
+
+    def _create_external_position(self, position: Position) -> int:
+        """Cria a posição externa e preserva o opened_at vindo da Binance.
+
+        Database.create_position ignora o opened_at informado e grava o
+        instante atual; o ajuste via update_position devolve o timestamp
+        da Binance (updateTime / último fill), que é o fato conhecido.
+        """
+        position_id = self.db.create_position(position)
+        if position.opened_at:
+            stored = self.db.get_position(position_id)
+            if stored is not None and stored.opened_at != position.opened_at:
+                self.db.update_position(
+                    Position(**{**stored.__dict__, "opened_at": position.opened_at})
+                )
+        return position_id
+
     def reconcile_futures_positions(self) -> dict:
         """Reconcilia posições locais Futures com a Binance (NF2).
 
+        A Binance é a fonte da verdade:
         - Binance sem posição e local aberta: fecha a posição local SEM
           enviar ordem (com o preço de marcação), para não ficar "aberta
           para sempre" depois de um stop disparado ou fechamento manual.
-        - Divergência de lado/quantidade ou stop órfão/sem registro local:
-          só registra alerta no log — NUNCA opera automaticamente sobre ela.
+        - Posição na Binance sem registro local: IMPORTA como posição
+          externa (strategy_id="binance", entryPrice real da Binance) e
+          reserva a margem correspondente.
+        - Saldo: compara o saldo livre da Binance com a carteira local;
+          divergência acima de 1% ou 10 USDT (o maior) vira alerta +
+          evento — a carteira local NUNCA é sobrescrita aqui.
+        - Stops: stop aberto na Binance com id diferente do local é
+          adotado (vale a Binance); posição sem stop válido na Binance
+          vira alerta de posição desprotegida.
+        - Divergência de lado/quantidade ou stop órfão: só alerta — NUNCA
+          opera automaticamente sobre ela.
         - O P&L realizado da posição fechada pela reconciliação NÃO é
           apurado (o preço exato de saída é desconhecido; só há o mark).
+        - Toda correção/divergência gera um registro em app_events, além
+          do log. O resumo inclui as novas ações (imported_external,
+          balance_alerts, stops_updated).
         """
         summary: dict = {
             "product": "usdm_futures",
             "checked_symbols": [],
             "closed_locally": [],
             "alerts": [],
+            "imported_external": [],
+            "balance_alerts": [],
+            "stops_updated": [],
         }
         try:
             settings = self.db.load_settings()
@@ -593,22 +658,25 @@ class ExecutionEngine:
         open_positions = [
             p for p in self.db.get_all_positions() if p.status == "open"
         ]
-        for symbol in sorted({p.symbol for p in open_positions}):
+        # Símbolos locais + BTCUSDT: sem posição local não há símbolo para
+        # varrer, e sem um endpoint de "todas as posições" a reconciliação
+        # só consegue descobrir posição externa no símbolo do escopo do
+        # MVP (BTC). Símbolos fora disso continuam sem importação.
+        symbols = sorted({p.symbol for p in open_positions} | {"BTCUSDT"})
+        for symbol in symbols:
             summary["checked_symbols"].append(symbol)
             try:
                 result = client.get_position(symbol)
             except Exception as exc:
                 message = f"Reconciliação Futures {symbol}: falha ao consultar posição: {exc}"
-                self.logger.warning(message)
-                summary["alerts"].append(message)
+                self._reconcile_alert(summary, message)
                 continue
             if not result.get("success"):
                 message = (
                     f"Reconciliação Futures {symbol}: não foi possível consultar "
                     f"a posição ({result.get('message')})"
                 )
-                self.logger.warning(message)
-                summary["alerts"].append(message)
+                self._reconcile_alert(summary, message)
                 continue
             data = result.get("data") or {}
             try:
@@ -632,8 +700,7 @@ class ExecutionEngine:
                         f"#{position.id} é {position.side} e a Binance tem "
                         f"{binance_side}; nenhuma ordem enviada."
                     )
-                    self.logger.warning(message)
-                    summary["alerts"].append(message)
+                    self._reconcile_alert(summary, message)
                 elif abs(abs(amount) - position.quantity) > max(
                     1e-9, position.quantity * 0.001
                 ):
@@ -642,48 +709,339 @@ class ExecutionEngine:
                         f"{position.quantity} x Binance {abs(amount)}; nenhuma "
                         "ordem enviada."
                     )
-                    self.logger.warning(message)
-                    summary["alerts"].append(message)
+                    self._reconcile_alert(summary, message)
+            stops_known = True
+            stop_by_id: dict[str, dict] = {}
             try:
                 stops = client.get_open_algo_orders(symbol)
             except Exception as exc:
+                stops_known = False
                 self.logger.warning(
                     f"Reconciliação Futures {symbol}: falha ao consultar stops: {exc}"
                 )
-                continue
+                stops = {"success": False}
             if not stops.get("success"):
-                self.logger.warning(
-                    f"Reconciliação Futures {symbol}: não foi possível consultar "
-                    f"os stops abertos ({stops.get('message')})"
+                if stops_known:
+                    stops_known = False
+                    self.logger.warning(
+                        f"Reconciliação Futures {symbol}: não foi possível consultar "
+                        f"os stops abertos ({stops.get('message')})"
+                    )
+            else:
+                for order in stops.get("orders") or []:
+                    algo_id = str(order.get("algoId") or order.get("orderId") or "")
+                    if algo_id:
+                        stop_by_id[algo_id] = order
+            if local:
+                if stops_known:
+                    self._reconcile_futures_stops(symbol, local, stop_by_id, summary)
+            else:
+                claimed_stop = self._import_external_futures_position(
+                    symbol, data, mark_price, stop_by_id, summary
                 )
-                continue
-            open_stop_ids = {
-                str(order.get("algoId") or order.get("orderId") or "")
-                for order in stops.get("orders") or []
-            }
-            open_stop_ids.discard("")
-            known_ids = {
-                str(p.exchange_stop_id) for p in local if p.exchange_stop_id
-            }
-            for algo_id in sorted(open_stop_ids - known_ids):
+                claimed = {claimed_stop} if claimed_stop else set()
+                for algo_id in sorted(set(stop_by_id) - claimed):
+                    message = (
+                        f"Stop Futures {algo_id} aberto na Binance para {symbol} sem "
+                        "registro local; nenhuma ação automática."
+                    )
+                    self._reconcile_alert(summary, message)
+        self._reconcile_futures_balance(client, summary)
+        return summary
+
+    def _reconcile_futures_stops(
+        self,
+        symbol: str,
+        local: list[Position],
+        stop_by_id: dict[str, dict],
+        summary: dict,
+    ) -> None:
+        """Confere/adota os stops Futures da Binance para as posições locais.
+
+        - Stop local presente entre os stops abertos: confirmado, nada a
+          fazer.
+        - Uma única posição local e um único stop aberto no símbolo: o
+          stop só pode ser dela (One-way + closePosition=true); o id
+          local é atualizado para o da Binance e a adoção é registrada.
+        - Stop local ausente dos stops abertos: alerta (pode ter disparado
+          ou sido cancelado) + alerta de posição desprotegida.
+        - Stop aberto sem registro local: só alerta, nunca opera.
+        """
+        open_stop_ids = set(stop_by_id)
+        effective_stop = {p.id: p.exchange_stop_id for p in local}
+        claimed = {
+            p.exchange_stop_id
+            for p in local
+            if p.exchange_stop_id in open_stop_ids
+        }
+        if len(local) == 1 and len(open_stop_ids) == 1:
+            position = local[0]
+            only_id = next(iter(open_stop_ids))
+            if only_id not in claimed:
+                old_id = position.exchange_stop_id
+                updated = Position(
+                    **{**position.__dict__, "exchange_stop_id": only_id}
+                )
+                self.db.update_position(updated)
+                effective_stop[position.id] = only_id
+                claimed.add(only_id)
                 message = (
-                    f"Stop Futures {algo_id} aberto na Binance para {symbol} sem "
-                    "registro local; nenhuma ação automática."
+                    f"Stop Futures {only_id} da Binance adotado para a posição "
+                    f"local #{position.id} ({symbol}); id anterior: "
+                    f"{old_id or 'sem registro'}."
                 )
                 self.logger.warning(message)
-                summary["alerts"].append(message)
-            for position in local:
-                if position.exchange_stop_id and (
-                    position.exchange_stop_id not in open_stop_ids
-                ):
-                    message = (
-                        f"Stop local {position.exchange_stop_id} da posição "
-                        f"#{position.id} ({symbol}) não está entre os stops "
-                        "abertos na Binance; pode ter disparado ou sido cancelado."
-                    )
-                    self.logger.warning(message)
-                    summary["alerts"].append(message)
-        return summary
+                summary["stops_updated"].append(
+                    {
+                        "position_id": position.id,
+                        "symbol": symbol,
+                        "old_stop_id": old_id,
+                        "stop_id": only_id,
+                    }
+                )
+                self._record_reconcile_event(message)
+        for algo_id in sorted(
+            open_stop_ids - {value for value in effective_stop.values() if value}
+        ):
+            message = (
+                f"Stop Futures {algo_id} aberto na Binance para {symbol} sem "
+                "registro local; nenhuma ação automática."
+            )
+            self._reconcile_alert(summary, message)
+        for position in local:
+            stop_id = effective_stop[position.id]
+            if stop_id and stop_id not in open_stop_ids:
+                message = (
+                    f"Stop local {stop_id} da posição "
+                    f"#{position.id} ({symbol}) não está entre os stops "
+                    "abertos na Binance; pode ter disparado ou sido cancelado."
+                )
+                self._reconcile_alert(summary, message)
+            if not stop_id or stop_id not in open_stop_ids:
+                message = (
+                    f"Posição Futures #{position.id} ({symbol} "
+                    f"{position.side}) está DESPROTEGIDA: nenhum stop válido "
+                    "na Binance; nenhuma ordem enviada."
+                )
+                self._reconcile_alert(summary, message)
+
+    def _import_external_futures_position(
+        self,
+        symbol: str,
+        data: dict,
+        mark_price: float | None,
+        stop_by_id: dict[str, dict],
+        summary: dict,
+    ) -> str:
+        """Importa posição Futures que só existe na Binance.
+
+        Fato, não plano: strategy_id="binance", lado/quantidade/preço de
+        entrada vindos de get_position (entryPrice real; updateTime vira o
+        opened_at — é a última atualização da posição na Binance, pois a
+        abertura exata não vem na resposta). O stop é o trigger do único
+        stop aberto no símbolo, se houver exatamente um; com vários stops
+        sem vínculo claro, nenhum é adotado. A margem correspondente
+        (nocional + taxa estimada 0, sem taxa conhecida) é reservada; se o
+        saldo local não cobre, a posição fica importada mesmo assim e só
+        registra o alerta. Retorna o id do stop adotado ("" se nenhum).
+        """
+        try:
+            amount = float(data.get("positionAmt", 0) or 0)
+        except (TypeError, ValueError):
+            return ""
+        quantity = abs(amount)
+        if quantity <= 0:
+            return ""
+        side = "long" if amount > 0 else "short"
+        try:
+            entry_price = float(data.get("entryPrice") or 0) or 0.0
+        except (TypeError, ValueError):
+            entry_price = 0.0
+        entry_estimated = False
+        if entry_price <= 0:
+            # A Binance sempre informa entryPrice para posição aberta; sem
+            # ele, usa o mark como estimativa e marca como estimado.
+            entry_price = mark_price or 0.0
+            entry_estimated = True
+        if entry_price <= 0:
+            message = (
+                f"Reconciliação Futures {symbol}: posição de {quantity} na "
+                "Binance sem preço de entrada nem mark; importação adiada."
+            )
+            self._reconcile_alert(summary, message)
+            return ""
+        stop_id = ""
+        stop_price = 0.0
+        if len(stop_by_id) == 1:
+            order = next(iter(stop_by_id.values()))
+            stop_id = str(order.get("algoId") or order.get("orderId") or "")
+            try:
+                stop_price = (
+                    float(order.get("triggerPrice") or order.get("stopPrice") or 0.0)
+                    or 0.0
+                )
+            except (TypeError, ValueError):
+                stop_price = 0.0
+        elif stop_by_id:
+            message = (
+                f"Reconciliação Futures {symbol}: {len(stop_by_id)} stops "
+                "abertos na Binance sem vínculo claro com a posição externa; "
+                "nenhum stop adotado."
+            )
+            self._reconcile_alert(summary, message)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        opened_at = self._order_time(data.get("updateTime")) or now
+        current_price = mark_price or entry_price
+        notional = quantity * entry_price
+        position = Position(
+            id=0,
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            entry_price=entry_price,
+            avg_entry_price=entry_price,
+            current_price=current_price,
+            stop_price=stop_price,
+            take_profit_price=0.0,
+            strategy_id="binance",
+            status="open",
+            opened_at=opened_at,
+            closed_at="",
+            realized_pnl=0.0,
+            fees_paid=0.0,
+            exchange_stop_id=stop_id,
+        )
+        try:
+            position_id = self._create_external_position(position)
+        except Exception as exc:
+            message = (
+                f"Reconciliação Futures {symbol}: não foi possível importar a "
+                f"posição externa da Binance: {exc}"
+            )
+            self._reconcile_alert(summary, message)
+            return ""
+        position = Position(**{**position.__dict__, "id": position_id})
+        trade = Trade(
+            id=0,
+            position_id=position_id,
+            symbol=symbol,
+            side="buy" if side == "long" else "sell",
+            quantity=quantity,
+            price=entry_price,
+            fee=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            total_cost=0.0,
+            is_entry=True,
+            executed_at=opened_at,
+            strategy_id="binance",
+            cost_breakdown={
+                "mode": "futures_demo",
+                "source": "binance",
+                "external": True,
+                "entry_price_source": (
+                    "mark_price_estimate" if entry_estimated else "binance"
+                ),
+                "stop_id": stop_id,
+            },
+            exchange_order_id="",
+        )
+        self.db.create_trade(trade)
+        margin_note = ""
+        try:
+            self.wallet_manager.reserve_margin(notional)
+        except ValueError as exc:
+            margin_note = (
+                f" Margem de {notional:.2f} USDT NÃO pôde ser reservada "
+                f"localmente ({exc})."
+            )
+            self.logger.warning(
+                f"Reconciliação Futures {symbol}: {margin_note.strip()}"
+            )
+        message = (
+            f"Posição externa Futures importada da Binance: {side} {quantity} "
+            f"{symbol} @ {entry_price:.2f} USDT"
+            + (
+                " (preço de entrada ESTIMADO a partir do mark)"
+                if entry_estimated
+                else ""
+            )
+            + (
+                f", stop {stop_id} @ {stop_price:.2f}"
+                if stop_id
+                else ", sem stop na Binance"
+            )
+            + f"; margem reservada {notional:.2f} USDT.{margin_note} "
+            "Nenhuma ordem enviada."
+        )
+        self.logger.warning(message)
+        summary["imported_external"].append(
+            {
+                "position_id": position_id,
+                "symbol": symbol,
+                "side": side,
+                "quantity": quantity,
+                "entry_price": entry_price,
+                "estimated_entry": entry_estimated,
+                "stop_id": stop_id,
+                "stop_price": stop_price,
+                "margin_reserved": notional,
+            }
+        )
+        self._record_reconcile_event(message)
+        return stop_id
+
+    def _reconcile_futures_balance(self, client, summary: dict) -> None:
+        """Compara o saldo livre Futures da Binance com a carteira local.
+
+        Divergência acima de 1% (do maior dos dois saldos) ou 10 USDT, o
+        que for maior, vira alerta + evento. A carteira local NÃO é
+        sobrescrita: ela é a contabilidade; o saldo da Binance é a verdade
+        exibida. Clientes sem get_free_balance (fakes antigos) pulam a
+        checagem em silêncio.
+        """
+        get_free_balance = getattr(client, "get_free_balance", None)
+        if get_free_balance is None:
+            return
+        try:
+            result = get_free_balance("USDT")
+        except Exception as exc:
+            self.logger.warning(
+                f"Reconciliação Futures: falha ao consultar saldo livre: {exc}"
+            )
+            return
+        if not result.get("success"):
+            self.logger.warning(
+                "Reconciliação Futures: não foi possível consultar o saldo "
+                f"livre ({result.get('message')})"
+            )
+            return
+        try:
+            binance_free = float((result.get("data") or {}).get("free", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return
+        local_available = self.db.load_wallet().available_balance
+        threshold = max(0.01 * max(local_available, binance_free), 10.0)
+        difference = abs(binance_free - local_available)
+        if difference <= threshold:
+            return
+        message = (
+            f"Divergência de saldo Futures: Binance livre {binance_free:.2f} "
+            f"USDT x carteira local disponível {local_available:.2f} USDT "
+            f"(diferença {difference:.2f} USDT, tolerância {threshold:.2f} "
+            "USDT). A carteira local NÃO foi alterada; o saldo da Binance "
+            "é a verdade exibida."
+        )
+        self.logger.warning(message)
+        summary["balance_alerts"].append(
+            {
+                "binance_free": binance_free,
+                "local_available": local_available,
+                "difference": difference,
+                "threshold": threshold,
+            }
+        )
+        self._record_reconcile_event(message)
 
     def _close_local_position_as_gone(
         self, position: Position, mark_price: float | None, summary: dict
@@ -701,10 +1059,15 @@ class ExecutionEngine:
             }
         )
         self.db.update_position(updated)
-        # Devolve a margem reservada na abertura (mesma fórmula do
-        # fechamento total Futures); o realizado fica inalterado porque o
-        # preço exato de saída é desconhecido.
-        margin = position.quantity * position.avg_entry_price + position.fees_paid
+        # Devolve a margem reservada na abertura com a MESMA fórmula dos
+        # fechamentos (C4): nocional da quantidade restante + taxa de
+        # entrada proporcional a ela. Nunca position.fees_paid: ele inclui
+        # taxas de saída de fechamentos parciais, e devolvê-las reembolsaria
+        # taxas. O realizado fica inalterado porque o preço exato de saída
+        # é desconhecido.
+        margin = position.quantity * position.avg_entry_price + self._entry_fee_share(
+            position, position.quantity
+        )
         try:
             self.wallet_manager.release_margin(margin, 0.0)
         except Exception as exc:
@@ -719,17 +1082,34 @@ class ExecutionEngine:
         )
         self.logger.warning(message)
         summary["closed_locally"].append(
-            {"position_id": position.id, "symbol": position.symbol, "mark_price": mark}
+            {
+                "position_id": position.id,
+                "symbol": position.symbol,
+                "mark_price": mark,
+                "margin_released": margin,
+            }
         )
+        self._record_reconcile_event(message)
 
     def reconcile_spot_startup(self) -> dict:
-        """Reconciliação leve do Spot na inicialização (NF2).
+        """Reconciliação do Spot na inicialização (NF2).
 
-        Consulta ordens abertas e saldos e registra log de divergência se
-        houver ordem aberta na Binance ou saldo em BTC sem posição local
-        correspondente. Nunca fecha nada automaticamente.
+        A Binance é a fonte da verdade:
+        - Saldo em BTC (ou outro ativo) sem posição local: tenta importar
+          como posição externa (strategy_id="binance") com o preço de
+          entrada ESTIMADO a partir do último fill de compra; sem fill de
+          compra, só alerta (o saldo já aparece via snapshot).
+        - Ordem aberta na Binance sem registro local: só alerta, nunca
+          opera sobre ela. Nunca fecha nada automaticamente.
+        - Toda correção/divergência gera um registro em app_events, além
+          do log. O resumo inclui as importações (imported_external).
         """
-        summary: dict = {"product": "spot", "checked_symbols": [], "alerts": []}
+        summary: dict = {
+            "product": "spot",
+            "checked_symbols": [],
+            "alerts": [],
+            "imported_external": [],
+        }
         try:
             settings = self.db.load_settings()
         except Exception:
@@ -764,8 +1144,7 @@ class ExecutionEngine:
                         f"{len(orders['orders'])} ordem(ns) aberta(s) na Binance "
                         "sem gestão local; nenhuma ação automática."
                     )
-                    self.logger.warning(message)
-                    summary["alerts"].append(message)
+                    self._reconcile_alert(summary, message)
                 elif not orders.get("success"):
                     self.logger.warning(
                         f"Reconciliação Spot {symbol}: não foi possível consultar "
@@ -793,22 +1172,148 @@ class ExecutionEngine:
                 None,
             )
             if free_base > 0 and local_long is None:
-                message = (
-                    f"Divergência Spot {symbol}: saldo de {free_base} {base_asset} "
-                    "na Binance sem posição long local correspondente; nenhuma "
-                    "ação automática."
+                imported = self._import_external_spot_position(
+                    symbol, base_asset, free_base, client, summary
                 )
-                self.logger.warning(message)
-                summary["alerts"].append(message)
+                if not imported:
+                    message = (
+                        f"Divergência Spot {symbol}: saldo de {free_base} {base_asset} "
+                        "na Binance sem posição long local correspondente; nenhuma "
+                        "ação automática."
+                    )
+                    self._reconcile_alert(summary, message)
             elif local_long is not None and free_base <= 0:
                 message = (
                     f"Divergência Spot {symbol}: posição long local aberta "
                     f"(#{local_long.id}) mas saldo de {base_asset} zerado na "
                     "Binance; nenhuma ação automática."
                 )
-                self.logger.warning(message)
-                summary["alerts"].append(message)
+                self._reconcile_alert(summary, message)
         return summary
+
+    def _import_external_spot_position(
+        self,
+        symbol: str,
+        base_asset: str,
+        free_base: float,
+        client,
+        summary: dict,
+    ) -> bool:
+        """Importa saldo Spot sem posição local como posição externa.
+
+        O preço de entrada é ESTIMADO a partir do último fill de compra
+        em get_trade_history: o Spot não informa entryPrice da posição, e
+        o saldo pode misturar várias compras. Sem nenhum fill de compra,
+        NÃO importa — só alerta (o saldo já aparece via snapshot). Fato,
+        não plano: strategy_id="binance", sem stop de estratégia
+        (stop_price 0.0; o Spot não tem stop na corretora) e sem motivo de
+        entrada. Retorna True se importou.
+        """
+        get_history = getattr(client, "get_trade_history", None)
+        if get_history is None:
+            return False
+        try:
+            history = get_history(symbol)
+        except Exception as exc:
+            self.logger.warning(
+                f"Reconciliação Spot {symbol}: falha ao consultar histórico: {exc}"
+            )
+            return False
+        if not history.get("success"):
+            return False
+        buys = []
+        for item in history.get("data") or []:
+            if str(item.get("side")) != "buy":
+                continue
+            price = float(item.get("price") or 0)
+            if price <= 0:
+                # Formato sem preço médio: estima por quote_qty/quantity.
+                quantity = float(item.get("quantity") or 0)
+                quote_qty = float(item.get("quote_qty") or 0)
+                price = quote_qty / quantity if quantity > 0 else 0.0
+            if price > 0:
+                buys.append({**item, "price": price})
+        if not buys:
+            return False
+        # get_trade_history devolve os fills ordenados por tempo.
+        last_buy = buys[-1]
+        entry_price = float(last_buy["price"])
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        opened_at = self._order_time(last_buy.get("time")) or now
+        position = Position(
+            id=0,
+            symbol=symbol,
+            side="long",
+            quantity=free_base,
+            entry_price=entry_price,
+            avg_entry_price=entry_price,
+            current_price=entry_price,
+            stop_price=0.0,
+            take_profit_price=0.0,
+            strategy_id="binance",
+            status="open",
+            opened_at=opened_at,
+            closed_at="",
+            realized_pnl=0.0,
+            fees_paid=0.0,
+            exchange_stop_id="",
+        )
+        try:
+            position_id = self._create_external_position(position)
+        except Exception as exc:
+            message = (
+                f"Reconciliação Spot {symbol}: não foi possível importar a "
+                f"posição externa da Binance: {exc}"
+            )
+            self._reconcile_alert(summary, message)
+            return False
+        order_id = str(last_buy.get("order_id") or "")
+        trade = Trade(
+            id=0,
+            position_id=position_id,
+            symbol=symbol,
+            side="buy",
+            quantity=free_base,
+            price=entry_price,
+            fee=0.0,
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            total_cost=0.0,
+            is_entry=True,
+            executed_at=opened_at,
+            strategy_id="binance",
+            cost_breakdown={
+                "mode": "demo",
+                "source": "binance",
+                "external": True,
+                "estimated_entry": True,
+                "fill_quantity": float(last_buy.get("quantity") or 0.0),
+                "order_id": order_id,
+            },
+            exchange_order_id=f"demo:{order_id}" if order_id else "",
+        )
+        self.db.create_trade(trade)
+        message = (
+            f"Posição externa Spot importada da Binance: {free_base} "
+            f"{base_asset} ({symbol}) com preço de entrada ESTIMADO "
+            f"{entry_price:.2f} USDT (último fill de compra da Binance, "
+            f"ordem {order_id or 'desconhecida'}); sem stop de estratégia; "
+            "nenhuma ordem enviada."
+        )
+        self.logger.warning(message)
+        summary["imported_external"].append(
+            {
+                "position_id": position_id,
+                "symbol": symbol,
+                "side": "long",
+                "quantity": free_base,
+                "entry_price": entry_price,
+                "estimated_entry": True,
+                "order_id": order_id,
+            }
+        )
+        self._record_reconcile_event(message)
+        return True
 
     def _execute_demo_buy(
         self,
@@ -985,7 +1490,19 @@ class ExecutionEngine:
         quantity: float | None,
         usdt_amount: float | None,
     ) -> ExecutionResult:
-        """Fecha short legado local; Spot Demo/Testnet não abre short nativo."""
+        """Fecha short legado local; Spot Demo/Testnet não abre short nativo.
+
+        Auditoria (Binance como fonte da verdade): este é o ÚNICO caminho
+        de execução que registra posição/trade sem verificar um fill na
+        Binance — e é intencional: o short que ele fecha nunca existiu na
+        corretora (é simulado localmente; o Spot Demo não tem short
+        nativo), então não há ordem nem fill para confirmar. O trade
+        gravado aqui é só a contabilidade local do encerramento, ao preço
+        de referência informado. Nenhuma ordem é enviada. Todos os demais
+        caminhos (_execute_demo_buy/_execute_demo_sell/_execute_futures_open/
+        _execute_futures_close) só registram depois de
+        _place_and_resolve_fill confirmar o fill.
+        """
         environment_label = self._environment_label(settings)
         if quantity is None and usdt_amount is not None:
             quantity = usdt_amount / price
