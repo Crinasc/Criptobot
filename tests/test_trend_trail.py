@@ -126,6 +126,87 @@ class TrendTrailTests(unittest.TestCase):
         self.assertFalse(self.strategy._reversal_confirmed(candle, "short"))
         self.assertEqual(self.strategy._stop_out_side, "")
 
+    # ---------- expiração da direção do 15m (NF5) ----------
+    def _warm_up_aligned(self):
+        """Aquece 15m e 5m terminando no mesmo instante (último 15m).
+
+        Devolve o timestamp (ms) do último candle de 15m.
+        """
+        self._feed_htf("up")
+        t_htf = BASE_TS + 119 * 900_000
+        start_5m = t_htf - 119 * 300_000
+        for index in range(120):
+            close = 50000.0 + index * 10.0
+            self.strategy.on_candle_closed(
+                _candle(start_5m + index * 300_000, close, step=8.0)
+            )
+        self.assertTrue(self.strategy.indicators.is_ready())
+        self.assertEqual(self.strategy._htf_trend, "long")
+        return t_htf
+
+    def _live_5m(self, t_htf, minutes):
+        """Avança candles de 5m sem alimentar o 15m; devolve o último ts."""
+        count = minutes // 5
+        last_close = 50000.0 + 119 * 10.0
+        for index in range(1, count + 1):
+            close = last_close + index * 10.0
+            self.strategy.on_candle_closed(
+                _candle(t_htf + index * 300_000, close, step=8.0)
+            )
+        return t_htf + count * 300_000
+
+    def _breakout_at(self, timestamp):
+        values = self.strategy.indicators.get_values()
+        close = values["donchian_upper"] + 5.0
+        return _candle(timestamp, close, step=8.0)
+
+    def test_htf_direction_expires_after_two_15m_candles_without_update(self):
+        t_htf = self._warm_up_aligned()
+        # 30 min de candles de 5m sem nenhum candle novo de 15m.
+        self._live_5m(t_htf, 30)
+        self.assertEqual(self.strategy._htf_trend, "")
+
+        self.strategy.entries_enabled = True
+        signal = self.strategy.on_candle_closed(
+            self._breakout_at(t_htf + 35 * 60_000)
+        )
+
+        self.assertEqual(signal.type, SignalType.NONE)
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
+
+    def test_htf_direction_still_valid_before_expiry(self):
+        t_htf = self._warm_up_aligned()
+        # 20 min sem 15m: direção ainda vale (menos de 2 candles de 15m).
+        self._live_5m(t_htf, 20)
+        self.assertEqual(self.strategy._htf_trend, "long")
+
+        self.strategy.entries_enabled = True
+        signal = self.strategy.on_candle_closed(
+            self._breakout_at(t_htf + 25 * 60_000)
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        self.assertIsNotNone(self.db.get_open_position("trend_trail"))
+
+    def test_fresh_htf_candle_restores_expired_direction(self):
+        t_htf = self._warm_up_aligned()
+        self._live_5m(t_htf, 35)
+        self.assertEqual(self.strategy._htf_trend, "")
+
+        # Um candle novo de 15m (continuando a alta) devolve a direção.
+        self.strategy.on_higher_timeframe_candle(
+            _candle(t_htf + 30 * 60_000, 52400.0, step=30.0)
+        )
+        self.assertEqual(self.strategy._htf_trend, "long")
+
+        self.strategy.entries_enabled = True
+        signal = self.strategy.on_candle_closed(
+            self._breakout_at(t_htf + 40 * 60_000)
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        self.assertIsNotNone(self.db.get_open_position("trend_trail"))
+
 
 if __name__ == "__main__":
     unittest.main()

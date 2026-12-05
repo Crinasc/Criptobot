@@ -238,6 +238,46 @@ class ExecutionEngine:
         self.logger.warning("Nova entrada bloqueada: %s", message)
         return ExecutionResult(False, message)
 
+    def _unprotected_open_position(self, symbol: str) -> Position | None:
+        """Posição aberta do símbolo sem stop (stop_price <= 0), se houver.
+
+        Vale para qualquer estratégia, inclusive posição externa
+        importada (strategy_id="binance").
+        """
+        for item in self.db.get_all_positions():
+            if (
+                item.status == "open"
+                and item.symbol == symbol
+                and item.stop_price <= 0
+            ):
+                return item
+        return None
+
+    def _unprotected_block(self, symbol: str) -> ExecutionResult | None:
+        """Bloqueio de NOVAS entradas com posição aberta SEM STOP (S2.6).
+
+        Retorna o ExecutionResult de falha ou None quando a entrada pode
+        seguir. Só os caminhos de abertura chamam este método: fechar
+        uma posição nunca passa por aqui. Enquanto houver posição aberta
+        no símbolo sem stop, nenhuma entrada nova no símbolo é aceita —
+        o robô não entra em novas operações enquanto houver posição sem
+        proteção. A trava do símbolo (1 posição por símbolo) já
+        bloquearia por outro motivo; este bloqueio é explícito, com
+        mensagem clara sobre como resolver.
+        """
+        unprotected = self._unprotected_open_position(symbol)
+        if unprotected is None:
+            return None
+        message = (
+            f"Entrada bloqueada: existe uma posição aberta em {symbol} SEM "
+            f"STOP (#{unprotected.id}, estratégia "
+            f"'{unprotected.strategy_id}'). Feche a posição na Binance ou "
+            "crie um stop para ela por lá; novas entradas em "
+            f"{symbol} só voltam depois que a posição estiver protegida."
+        )
+        self.logger.warning("Nova entrada bloqueada: %s", message)
+        return ExecutionResult(False, message)
+
     def _entry_fee_share(self, position: Position, quantity: float) -> float:
         """Parte dos custos de entrada que pertence à quantidade encerrada.
 
@@ -454,20 +494,74 @@ class ExecutionEngine:
             "segunda ordem foi enviada."
         )
 
+    @staticmethod
+    def _new_stop_client_algo_id() -> str:
+        """Id único por tentativa de stop: "nxbs" + 32 hex (36 caracteres).
+
+        Válido como clientAlgoId na Binance (só letras/números, até 36
+        caracteres). A mesma tentativa reusa o mesmo id em todas as
+        retentativas; uma nova tentativa de stop gera um id novo.
+        """
+        return "nxbs" + uuid.uuid4().hex
+
+    def _find_created_stop(
+        self, client, symbol: str, client_algo_id: str
+    ) -> dict | None:
+        """Procura nos stops abertos o stop com este clientAlgoId (N1).
+
+        Devolve o stop encontrado ou None. Nunca levanta exceção nem
+        envia ordem: qualquer falha na consulta vira log e a retentativa
+        segue (o pior caso é o comportamento antigo, de criar outro).
+        """
+        get_open = getattr(client, "get_open_algo_orders", None)
+        if get_open is None:
+            return None
+        try:
+            result = get_open(symbol)
+        except Exception as exc:
+            self.logger.warning(
+                f"Falha ao consultar stops abertos antes de retentar: {exc}"
+            )
+            return None
+        if not isinstance(result, dict) or not result.get("success"):
+            return None
+        for order in result.get("orders") or []:
+            if str(order.get("clientAlgoId") or "") == client_algo_id:
+                return order
+        return None
+
     def _place_stop_market_with_retry(
         self, client, symbol: str, side: str, stop_price: float, attempts: int = 2
     ) -> dict:
-        """Envia STOP_MARKET com uma retentativa (NF9)."""
+        """Envia STOP_MARKET com uma retentativa (NF9) e sem duplicar (N1).
+
+        Toda a tentativa usa o mesmo clientAlgoId. Se o envio falhar,
+        antes de retentar o motor consulta os stops abertos: se o stop
+        já foi criado (resposta perdida no envio), reutiliza o existente
+        em vez de criar outro stop closePosition para a mesma posição.
+        """
+        client_algo_id = self._new_stop_client_algo_id()
         last: dict = {"success": False, "message": "stop não enviado"}
         for attempt in range(attempts):
             try:
-                result = client.place_stop_market(symbol, side, stop_price)
+                result = client.place_stop_market(
+                    symbol, side, stop_price, client_algo_id=client_algo_id
+                )
             except Exception as exc:
                 result = {"success": False, "message": str(exc)}
             if result.get("success"):
                 return result
             last = result
             if attempt + 1 < attempts:
+                reused = self._find_created_stop(client, symbol, client_algo_id)
+                if reused is not None:
+                    self.logger.warning(
+                        "Stop %s já estava criado na Binance (resposta "
+                        "perdida no envio); reutilizado em vez de criar "
+                        "outro.",
+                        reused.get("algoId") or reused.get("orderId") or "?",
+                    )
+                    return {"success": True, "order": reused, "reused": True}
                 self.logger.warning(
                     f"Envio do stop falhou ({result.get('message')}); retentando "
                     "uma vez."
@@ -553,8 +647,11 @@ class ExecutionEngine:
             "closed_locally": [],
             "alerts": [],
             "imported_external": [],
+            "unprotected_imported": [],
             "balance_alerts": [],
             "stops_updated": [],
+            "orphan_stops_cancelled": [],
+            "orphan_stops_pending": [],
         }
         try:
             settings = self.db.load_settings()
@@ -648,7 +745,9 @@ class ExecutionEngine:
                         stop_by_id[algo_id] = order
             if local:
                 if stops_known:
-                    self._reconcile_futures_stops(symbol, local, stop_by_id, summary)
+                    self._reconcile_futures_stops(
+                        symbol, local, stop_by_id, summary, client
+                    )
             else:
                 claimed_stop = self._import_external_futures_position(
                     symbol, data, mark_price, stop_by_id, summary
@@ -669,6 +768,7 @@ class ExecutionEngine:
         local: list[Position],
         stop_by_id: dict[str, dict],
         summary: dict,
+        client=None,
     ) -> None:
         """Confere/adota os stops Futures da Binance para as posições locais.
 
@@ -679,7 +779,14 @@ class ExecutionEngine:
           local é atualizado para o da Binance e a adoção é registrada.
         - Stop local ausente dos stops abertos: alerta (pode ter disparado
           ou sido cancelado) + alerta de posição desprotegida.
-        - Stop aberto sem registro local: só alerta, nunca opera.
+        - Stop órfão (S2.3): mais de um stop aberto e um deles é o stop
+          local válido — os outros são cancelados (mantém-se o que
+          corresponde ao exchange_stop_id local) e o cancelamento fica
+          registrado em app_events. Sem stop local válido entre os
+          abertos, não dá para saber qual é o órfão: só alerta, nunca
+          cancela. Se o cancelamento falhar, o órfão fica pendente
+          (summary + evento) e nenhum novo stop é criado para o símbolo
+          até resolver — a reconciliação nunca cria stops.
         """
         open_stop_ids = set(stop_by_id)
         effective_stop = {p.id: p.exchange_stop_id for p in local}
@@ -693,8 +800,33 @@ class ExecutionEngine:
             only_id = next(iter(open_stop_ids))
             if only_id not in claimed:
                 old_id = position.exchange_stop_id
+                new_stop_price = position.stop_price
+                adopted_price = 0.0
+                if new_stop_price <= 0:
+                    # Posição sem stop local (ex.: importada sem stop):
+                    # adota o trigger do stop da Binance como stop
+                    # local, para a posição voltar a ser protegida e as
+                    # entradas serem liberadas (S2.6).
+                    order = stop_by_id[only_id]
+                    try:
+                        adopted_price = (
+                            float(
+                                order.get("triggerPrice")
+                                or order.get("stopPrice")
+                                or 0.0
+                            )
+                            or 0.0
+                        )
+                    except (TypeError, ValueError):
+                        adopted_price = 0.0
+                    if adopted_price > 0:
+                        new_stop_price = adopted_price
                 updated = Position(
-                    **{**position.__dict__, "exchange_stop_id": only_id}
+                    **{
+                        **position.__dict__,
+                        "exchange_stop_id": only_id,
+                        "stop_price": new_stop_price,
+                    }
                 )
                 self.db.update_position(updated)
                 effective_stop[position.id] = only_id
@@ -703,6 +835,11 @@ class ExecutionEngine:
                     f"Stop Futures {only_id} da Binance adotado para a posição "
                     f"local #{position.id} ({symbol}); id anterior: "
                     f"{old_id or 'sem registro'}."
+                    + (
+                        f" Stop local adotado @ {new_stop_price:.2f}."
+                        if adopted_price > 0
+                        else ""
+                    )
                 )
                 self.logger.warning(message)
                 summary["stops_updated"].append(
@@ -714,9 +851,21 @@ class ExecutionEngine:
                     }
                 )
                 self._record_reconcile_event(message)
+        owned_ids = {
+            value for value in effective_stop.values() if value
+        } & open_stop_ids
+        cancel_algo_order = getattr(client, "cancel_algo_order", None)
         for algo_id in sorted(
             open_stop_ids - {value for value in effective_stop.values() if value}
         ):
+            if owned_ids and cancel_algo_order is not None:
+                # Tentativa de cancelamento (sucesso ou pendência ficam
+                # registrados em summary + app_events); não soma o alerta
+                # genérico de "nenhuma ação automática".
+                self._cancel_orphan_stop(
+                    cancel_algo_order, symbol, algo_id, summary
+                )
+                continue
             message = (
                 f"Stop Futures {algo_id} aberto na Binance para {symbol} sem "
                 "registro local; nenhuma ação automática."
@@ -738,6 +887,46 @@ class ExecutionEngine:
                     "na Binance; nenhuma ordem enviada."
                 )
                 self._reconcile_alert(summary, message)
+
+    def _cancel_orphan_stop(
+        self, cancel_algo_order, symbol: str, algo_id: str, summary: dict
+    ) -> bool:
+        """Cancela um stop órfão e registra o resultado (S2.3).
+
+        Retorna True se o cancelamento foi confirmado. Se falhar, o
+        órfão fica em ``orphan_stops_pending`` com evento visível: nenhum
+        novo stop é criado para o símbolo até resolver, e a próxima
+        reconciliação tenta cancelar de novo.
+        """
+        try:
+            result = cancel_algo_order(symbol, algo_id)
+        except Exception as exc:
+            result = {"success": False, "message": str(exc)}
+        if isinstance(result, dict) and result.get("success"):
+            message = (
+                f"Stop órfão Futures {algo_id} ({symbol}) cancelado na "
+                "reconciliação; o stop da posição local foi mantido."
+            )
+            self.logger.warning(message)
+            summary.setdefault("orphan_stops_cancelled", []).append(
+                {"symbol": symbol, "stop_id": algo_id}
+            )
+            self._record_reconcile_event(message)
+            return True
+        detail = ""
+        if isinstance(result, dict) and result.get("message"):
+            detail = f" ({result['message']})"
+        message = (
+            f"Stop órfão Futures {algo_id} ({symbol}) NÃO pôde ser "
+            f"cancelado{detail}; nenhum novo stop será criado para o "
+            "símbolo até resolver. Verifique manualmente na Binance."
+        )
+        self.logger.error(message)
+        summary.setdefault("orphan_stops_pending", []).append(
+            {"symbol": symbol, "stop_id": algo_id}
+        )
+        self._record_reconcile_event(message)
+        return False
 
     def _import_external_futures_position(
         self,
@@ -888,7 +1077,27 @@ class ExecutionEngine:
             + f"; margem reservada {notional:.2f} USDT.{margin_note} "
             "Nenhuma ordem enviada."
         )
-        self.logger.warning(message)
+        # S2.6 — decisão: NÃO criar stop automático para a posição
+        # importada. O motor não tem ATR nem preço de referência neste
+        # ponto para calcular o stop do robô (2x ATR), e inventar uma
+        # distância fixa seria um parâmetro novo de estratégia — fora
+        # deste lote — que poderia fechar a posição manual do usuário no
+        # primeiro repique. Em vez disso a posição fica marcada como
+        # desprotegida (stop 0.0, visível como SEM STOP na tela), o fato
+        # é registrado com destaque (log de erro + evento) e as novas
+        # entradas no símbolo ficam bloqueadas até o usuário resolver
+        # (fechar a posição na Binance ou criar um stop para ela por lá).
+        unprotected = not stop_id
+        if unprotected:
+            message += (
+                f" ATENÇÃO: posição SEM STOP — novas entradas em {symbol} "
+                "estão BLOQUEADAS até você fechar esta posição na Binance "
+                "ou criar um stop para ela por lá; a próxima reconciliação "
+                "libera as entradas."
+            )
+            self.logger.error(message)
+        else:
+            self.logger.warning(message)
         summary["imported_external"].append(
             {
                 "position_id": position_id,
@@ -902,6 +1111,16 @@ class ExecutionEngine:
                 "margin_reserved": notional,
             }
         )
+        if unprotected:
+            summary["unprotected_imported"].append(
+                {
+                    "position_id": position_id,
+                    "symbol": symbol,
+                    "side": side,
+                    "quantity": quantity,
+                    "entry_price": entry_price,
+                }
+            )
         self._record_reconcile_event(message)
         return stop_id
 
@@ -1693,6 +1912,9 @@ class ExecutionEngine:
             blocked = self._daily_loss_block(settings)
             if blocked is not None:
                 return blocked
+            blocked = self._unprotected_block(symbol)
+            if blocked is not None:
+                return blocked
         if settings.execution_mode == "demo":
             if position and position.side == "short":
                 return self._execute_futures_close(
@@ -1970,6 +2192,9 @@ class ExecutionEngine:
             blocked = self._daily_loss_block(settings)
             if blocked is not None:
                 return blocked
+            blocked = self._unprotected_block(symbol)
+            if blocked is not None:
+                return blocked
             return self._execute_futures_open(
                 settings,
                 strategy_id,
@@ -1999,6 +2224,9 @@ class ExecutionEngine:
         # Trava do dia: só bloqueia a ABERTURA de short. Fechar um long
         # aberto (acima) nunca passa por aqui.
         blocked = self._daily_loss_block(settings)
+        if blocked is not None:
+            return blocked
+        blocked = self._unprotected_block(symbol)
         if blocked is not None:
             return blocked
         return self._open_simulated_short(
@@ -2293,7 +2521,12 @@ class ExecutionEngine:
             if filters.get("success"):
                 new_stop = self._round_price(new_stop, filters["data"]["tick_size"])
             stop_side = "SELL" if position.side == "long" else "BUY"
-            created = client.place_stop_market(position.symbol, stop_side, new_stop)
+            # Mesmo helper da abertura/fechamento: clientAlgoId único por
+            # tentativa e reuso do stop já criado se a resposta se perder
+            # (N1), para o trailing não criar um segundo stop.
+            created = self._place_stop_market_with_retry(
+                client, position.symbol, stop_side, new_stop
+            )
             if not created.get("success"):
                 return False, created.get("message", "Falha ao criar novo stop."), new_stop, ""
             order = created.get("order", {})

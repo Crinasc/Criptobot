@@ -7,11 +7,13 @@ O motor reconcilia a cada ciclo o estado das estratégias no banco de dados:
 """
 
 import logging
+import os
 import signal
 import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Optional
 
 from cryptobot_lab.database import Database, Position, Settings
@@ -24,6 +26,71 @@ from cryptobot_lab.cost_calculator import (
 )
 from cryptobot_lab.indicators import Candle
 from cryptobot_lab.strategy import SignalType, StrategyBase, build_strategy
+
+try:
+    import fcntl
+except ImportError:  # Windows não tem fcntl
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # Linux/macOS não têm msvcrt
+    msvcrt = None
+
+
+class EngineAlreadyRunningError(RuntimeError):
+    """Outro motor já está rodando sobre o mesmo banco (B4.5)."""
+
+
+def _lock_engine_file(lock_path: Path):
+    """Trava exclusiva (não bloqueante) sobre o arquivo de trava.
+
+    Devolve o arquivo aberto — manter aberto enquanto o motor viver; a
+    trava é liberada ao fechar. Levanta EngineAlreadyRunningError se
+    outro processo (ou este mesmo) já tiver a trava. Funciona no Linux
+    (flock) e no Windows (msvcrt).
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "a+b")
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:
+            # O arquivo precisa ter ao menos 1 byte para travar no Windows.
+            lock_file.seek(0, os.SEEK_END)
+            if lock_file.tell() == 0:
+                lock_file.write(b"lock")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:  # pragma: no cover - sem mecanismo de trava nesta plataforma
+            raise RuntimeError("Trava de arquivo não suportada nesta plataforma.")
+    except (BlockingIOError, OSError) as exc:
+        lock_file.close()
+        raise EngineAlreadyRunningError(
+            "Outro motor do CryptoBot Lab já está rodando sobre este banco "
+            f"({lock_path.parent}). Feche o outro app/motor antes de abrir "
+            "outro — dois motores na mesma base abririam operações "
+            "duplicadas."
+        ) from exc
+    return lock_file
+
+
+def _unlock_engine_file(lock_file) -> None:
+    """Libera a trava do motor e fecha o arquivo (idempotente)."""
+    if lock_file is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            try:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    finally:
+        lock_file.close()
 
 
 class BackgroundEngine:
@@ -91,12 +158,29 @@ class BackgroundEngine:
         # Permite acordar o loop na hora quando uma estratégia muda
         self._wake_event = threading.Event()
 
-        # Carrega o estado inicial (ativa estratégias habilitadas / recupera posições)
-        self._sync_strategies()
+        # Trava exclusiva contra dois motores na mesma base (B4.5): o
+        # arquivo fica ao lado do banco (engine.lock) e é liberado no
+        # stop(). Sem ela, abrir o app duas vezes (ou app + motor avulso)
+        # operaria a mesma base em duplicata.
+        self._engine_lock_path = database.path.parent / "engine.lock"
+        self._engine_lock_file = None
+        self._engine_lock_file = _lock_engine_file(self._engine_lock_path)
 
-        # Reconciliação inicial com a Binance, antes das primeiras entradas.
-        self._last_reconcile = 0.0
-        self._reconcile_on_startup()
+        try:
+            # Carrega o estado inicial (ativa estratégias habilitadas / recupera posições)
+            self._sync_strategies()
+
+            # Reconciliação inicial com a Binance, antes das primeiras entradas.
+            self._last_reconcile = 0.0
+            self._reconcile_on_startup()
+        except Exception:
+            self._release_engine_lock()
+            raise
+
+    def _release_engine_lock(self) -> None:
+        """Libera a trava exclusiva do motor, se estiver com ela."""
+        lock_file, self._engine_lock_file = self._engine_lock_file, None
+        _unlock_engine_file(lock_file)
 
     def _reconcile_on_startup(self) -> None:
         """Reconciliação com a Binance Futures na inicialização (NF2).
@@ -511,18 +595,19 @@ class BackgroundEngine:
 
     def stop(self):
         """Para o motor graciosamente."""
-        if not self.running:
-            return
+        if self.running:
+            self.logger.info("Parando background engine...")
+            self.running = False
+            self._wake_event.set()  # acorda o loop imediatamente
 
-        self.logger.info("Parando background engine...")
-        self.running = False
-        self._wake_event.set()  # acorda o loop imediatamente
+            if self.thread and self.thread.is_alive():
+                self.thread.join(timeout=10)
 
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=10)
-
-        self.logger.info("Background engine parado")
-        self._notify_status()
+            self.logger.info("Background engine parado")
+            self._notify_status()
+        # A trava é liberada mesmo sem o motor ter rodado (ex.: criado
+        # e descartado sem start), para não bloquear o próximo motor.
+        self._release_engine_lock()
 
     def _run_loop(self):
         """Loop principal do motor."""

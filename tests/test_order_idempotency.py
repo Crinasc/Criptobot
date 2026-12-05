@@ -150,7 +150,9 @@ class FakeFuturesClient:
         self.executed[new_client_order_id] = order
         return {"success": True, "order": order}
 
-    def place_stop_market(self, symbol, side, stop_price, close_position=True):
+    def place_stop_market(
+        self, symbol, side, stop_price, close_position=True, client_algo_id=None
+    ):
         self.calls.append(("stop", side, stop_price, close_position))
         if self.fail_stop:
             return {"success": False, "message": "stop recusado"}
@@ -286,7 +288,7 @@ class IdempotencyTests(unittest.TestCase):
         )
         self.assertEqual(market_calls_after, market_calls_before)
 
-    def test_reconcile_only_alerts_on_mismatch_and_orphan_stop(self):
+    def test_reconcile_only_alerts_on_mismatch_and_cancels_orphan_stop(self):
         engine = self._futures_engine()
         engine.execute_buy(
             "strat_a", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
@@ -302,9 +304,14 @@ class IdempotencyTests(unittest.TestCase):
         self.futures.binance_position_amt = 0.01
         self.futures.open_stops.append({"algoId": 999})  # stop sem registro local
         summary = engine.reconcile_futures_positions()
-        self.assertTrue(
-            any("999" in alert for alert in summary["alerts"])
+        # S2.3: o órfão 999 é cancelado (o stop local 100 é conhecido e
+        # fica), não só alertado — e a posição local continua aberta.
+        self.assertEqual(
+            summary["orphan_stops_cancelled"],
+            [{"symbol": "BTCUSDT", "stop_id": "999"}],
         )
+        self.assertIn(("cancel_stop", "BTCUSDT", "999"), self.futures.calls)
+        self.assertNotIn(("cancel_stop", "BTCUSDT", "100"), self.futures.calls)
         self.assertIsNotNone(self.db.get_open_position("strat_a"))
 
     def test_safety_close_unconfirmed_keeps_local_position_open(self):

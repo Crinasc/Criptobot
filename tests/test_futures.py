@@ -5,9 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.futures_client import BinanceFuturesClient
+from cryptobot_lab.futures_client import BinanceFuturesClient, clear_filters_cache
 
 
 class FakeFuturesClient:
@@ -20,6 +22,7 @@ class FakeFuturesClient:
         self.fail_stop = fail_stop
         self.calls = []
         self.client_order_ids = []
+        self.stop_client_algo_ids = []
         self._next_order = 1
         self._next_stop = 100
 
@@ -72,8 +75,11 @@ class FakeFuturesClient:
             },
         }
 
-    def place_stop_market(self, symbol, side, stop_price, close_position=True):
+    def place_stop_market(
+        self, symbol, side, stop_price, close_position=True, client_algo_id=None
+    ):
         self.calls.append(("stop", side, stop_price, close_position))
+        self.stop_client_algo_ids.append(client_algo_id)
         if self.fail_stop:
             return {"success": False, "message": "stop recusado"}
         stop_id = self._next_stop
@@ -334,6 +340,188 @@ class FuturesClientTests(unittest.TestCase):
         self.assertAlmostEqual(fill["executed_qty"], 0.01)
         self.assertAlmostEqual(fill["avg_price"], 50000.0)
         self.assertAlmostEqual(fill["fee_quote"], 0.25)
+
+
+# ==================== retry com espera + cache de filtros (B4.1/I10) ====================
+def _api_error(status_code: int, code: int, message: str):
+    """BinanceAPIException com código e HTTP, como a Binance devolve."""
+    response = MagicMock()
+    response.text = f'{{"code": {code}, "msg": "{message}"}}'
+    return BinanceAPIException(
+        response, status_code, f'{{"code": {code}, "msg": "{message}"}}'
+    )
+
+
+def _futures_client_with_sdk(sdk, sleeps: list) -> BinanceFuturesClient:
+    factory = MagicMock()
+    factory.return_value = sdk
+    sdk.timestamp_offset = 0
+    sdk.futures_time.return_value = {"serverTime": 1_700_000_000_000}
+    return BinanceFuturesClient(
+        Settings(
+            futures_api_key="fk" * 15,
+            futures_api_secret="fs" * 15,
+        ),
+        client_factory=factory,
+        sleep=sleeps.append,
+    )
+
+
+class FuturesRetryTests(unittest.TestCase):
+    """Retry com espera crescente (B4.1/I10) e cache de filtros (I10)."""
+
+    def setUp(self):
+        clear_filters_cache()
+
+    def tearDown(self):
+        clear_filters_cache()
+
+    def test_429_retries_once_and_succeeds_with_1s_wait(self):
+        sdk = MagicMock()
+        sdk.futures_account_balance.side_effect = [
+            _api_error(429, -1003, "Too many requests"),
+            [{"asset": "USDT", "availableBalance": "100", "balance": "100"}],
+        ]
+        sleeps: list = []
+        client = _futures_client_with_sdk(sdk, sleeps)
+
+        result = client.get_free_balance("USDT")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["free"], 100.0)
+        self.assertEqual(sdk.futures_account_balance.call_count, 2)
+        self.assertEqual(sleeps, [1.0])
+
+    def test_timeout_retries_and_succeeds(self):
+        sdk = MagicMock()
+        sdk.futures_account_balance.side_effect = [
+            BinanceRequestException("timeout simulado"),
+            [{"asset": "USDT", "availableBalance": "50", "balance": "50"}],
+        ]
+        sleeps: list = []
+        client = _futures_client_with_sdk(sdk, sleeps)
+
+        result = client.get_free_balance("USDT")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["free"], 50.0)
+        self.assertEqual(sdk.futures_account_balance.call_count, 2)
+        self.assertEqual(sleeps, [1.0])
+
+    def test_insufficient_balance_does_not_retry(self):
+        sdk = MagicMock()
+        sdk.futures_account_balance.side_effect = _api_error(
+            400, -2010, "Account has insufficient balance for requested action."
+        )
+        sleeps: list = []
+        client = _futures_client_with_sdk(sdk, sleeps)
+
+        result = client.get_free_balance("USDT")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], -2010)
+        self.assertEqual(sdk.futures_account_balance.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_invalid_order_does_not_retry(self):
+        sdk = MagicMock()
+        sdk.futures_account_balance.side_effect = _api_error(
+            400, -1013, "Filter failure: LOT_SIZE"
+        )
+        sleeps: list = []
+        client = _futures_client_with_sdk(sdk, sleeps)
+
+        result = client.get_free_balance("USDT")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], -1013)
+        self.assertEqual(sdk.futures_account_balance.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_persistent_429_stops_after_3_attempts(self):
+        sdk = MagicMock()
+        sdk.futures_account_balance.side_effect = _api_error(
+            429, -1003, "Too many requests"
+        )
+        sleeps: list = []
+        client = _futures_client_with_sdk(sdk, sleeps)
+
+        result = client.get_free_balance("USDT")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], -1003)
+        self.assertEqual(sdk.futures_account_balance.call_count, 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+    def test_clock_error_still_syncs_and_retries_without_wait(self):
+        sdk = MagicMock()
+        sdk.futures_account_balance.side_effect = [
+            _api_error(400, -1021, "Timestamp for this request is outside of the recvWindow."),
+            [{"asset": "USDT", "availableBalance": "10", "balance": "10"}],
+        ]
+        sleeps: list = []
+        client = _futures_client_with_sdk(sdk, sleeps)
+
+        result = client.get_free_balance("USDT")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(sdk.futures_account_balance.call_count, 2)
+        self.assertEqual(sleeps, [])
+
+    def test_filters_cache_is_shared_between_clients(self):
+        sdk = MagicMock()
+        sdk.futures_exchange_info.return_value = {
+            "symbols": [
+                {
+                    "symbol": "BTCUSDT",
+                    "baseAsset": "BTC",
+                    "quoteAsset": "USDT",
+                    "status": "TRADING",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                        {
+                            "filterType": "LOT_SIZE",
+                            "stepSize": "0.001",
+                            "minQty": "0.001",
+                        },
+                        {
+                            "filterType": "MARKET_LOT_SIZE",
+                            "stepSize": "0.001",
+                            "minQty": "0.001",
+                        },
+                        {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                    ],
+                }
+            ]
+        }
+        first = _futures_client_with_sdk(sdk, [])
+        second = _futures_client_with_sdk(sdk, [])
+
+        result_first = first.get_symbol_filters("BTCUSDT")
+        result_second = second.get_symbol_filters("BTCUSDT")
+
+        self.assertTrue(result_first["success"])
+        self.assertEqual(result_first["data"], result_second["data"])
+        self.assertEqual(sdk.futures_exchange_info.call_count, 1)
+
+    def test_filters_cache_expires_after_1h(self):
+        sdk = MagicMock()
+        sdk.futures_exchange_info.return_value = {"symbols": []}
+        client = _futures_client_with_sdk(sdk, [])
+
+        self.assertFalse(client.get_symbol_filters("BTCUSDT")["success"])
+        self.assertEqual(sdk.futures_exchange_info.call_count, 1)
+        # Preenche o cache com um dado velho (mais de 1h) e confirma refetch.
+        import time as _time
+
+        import cryptobot_lab.futures_client as futures_module
+
+        futures_module._filters_cache["BTCUSDT"] = (
+            _time.monotonic() - 3601,
+            {"symbol": "BTCUSDT"},
+        )
+        self.assertFalse(client.get_symbol_filters("BTCUSDT")["success"])
+        self.assertEqual(sdk.futures_exchange_info.call_count, 2)
 
 
 if __name__ == "__main__":
