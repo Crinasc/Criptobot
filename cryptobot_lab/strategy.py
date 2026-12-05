@@ -5,6 +5,7 @@ executado pelo motor a cada ciclo de preço (inclusive entre candles).
 """
 
 import json
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
@@ -45,6 +46,9 @@ class Signal:
 class StrategyBase(ABC):
     """Classe base para todas as estratégias."""
 
+    # Timeframe superior usado como filtro de direção (vazio = não usa).
+    higher_timeframe = ""
+
     def __init__(
         self,
         strategy_id: str,
@@ -78,6 +82,11 @@ class StrategyBase(ABC):
         # Evita reentrar no mesmo candle em que uma posição acabou de ser fechada.
         self._last_exit_ts = 0
         self._had_position = False
+        # Último stop executado, usado para confirmar uma reversão próxima.
+        self._stop_out_ts = 0
+        self._stop_out_side = ""
+        # Último candle do timeframe superior já processado.
+        self._htf_last_ts = 0
 
     # ---------- parâmetros ----------
     def _num(self, name: str, default: float) -> float:
@@ -108,18 +117,27 @@ class StrategyBase(ABC):
         if self.position:
             self.db.update_position(self.position)
 
+    def notify_stop_out(self, side: str, timestamp: int = 0) -> None:
+        """Registra que o stop encerrou a posição, habilitando reversão confirmada."""
+        self._stop_out_side = side
+        self._stop_out_ts = timestamp or int(time.time() * 1000)
+
     # ---------- risco ----------
     def _trading_equity(self) -> float:
         wallet = self.db.load_wallet()
         return max(0.0, wallet.available_balance + wallet.invested_capital)
 
-    def _sized_quantity(self, entry_price: float, stop_price: float) -> float:
+    def _sized_quantity(
+        self, entry_price: float, stop_price: float, side: str = "long"
+    ) -> float:
         """Quantidade por risco (%), limitada por max_position_pct e saldo livre."""
         if entry_price <= 0 or stop_price <= 0:
             return 0.0
-        # Estratégias atuais são long-only: stop acima/igual à entrada não é
-        # uma distância de risco válida e faria a posição fechar imediatamente.
-        stop_distance = entry_price - stop_price
+        if side == "long" and stop_price >= entry_price:
+            return 0.0
+        if side == "short" and stop_price <= entry_price:
+            return 0.0
+        stop_distance = abs(entry_price - stop_price)
         if stop_distance <= 0:
             return 0.0
 
@@ -160,6 +178,10 @@ class StrategyBase(ABC):
     def on_price_update(self, price: float) -> Signal:
         """Processa atualização de preço."""
 
+    def on_higher_timeframe_candle(self, candle: Candle) -> None:
+        """Recebe candle fechado do timeframe superior (filtro de direção)."""
+        return None
+
     def get_status(self) -> dict:
         return {
             "strategy_id": self.strategy_id,
@@ -185,6 +207,26 @@ class StrategyBase(ABC):
             return False
         new_stop = close - atr * multiplier
         if self.position.stop_price < new_stop < close:
+            updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
+            if updated is not None:
+                self.position = updated
+                return updated.stop_price == new_stop
+        return False
+
+    def _trail_stop_short(
+        self, close: float, atr: Optional[float], multiplier: float
+    ) -> bool:
+        """Desce o stop de um short por ATR, sem colocá-lo no preço atual ou abaixo."""
+        if (
+            self.position is None
+            or not atr
+            or atr <= 0
+            or multiplier <= 0
+            or close <= 0
+        ):
+            return False
+        new_stop = close + atr * multiplier
+        if self.position.stop_price > new_stop > close:
             updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
             if updated is not None:
                 self.position = updated
@@ -418,10 +460,206 @@ class DonchianTurtleStrategy(StrategyBase):
         return Signal(SignalType.NONE, price)
 
 
+class TrendTrailStrategy(StrategyBase):
+    """Trend following 5m com trailing ATR e reversão confirmada após stop.
+
+    Entrada normal: tendência (EMA + ADX/DI) alinhada a um rompimento Donchian.
+    Reversão: depois de um stop, aceita a direção oposta se a tendência virar e
+    o candle confirmar, dentro de uma janela de poucos candles.
+    """
+
+    def __init__(
+        self,
+        database: Database,
+        engine: ExecutionEngine,
+        strategy_id: str = "trend_trail",
+    ):
+        super().__init__(strategy_id, database, engine)
+        self.higher_timeframe = str(self.params.get("higher_timeframe") or "15m")
+        self.indicators = Indicators(
+            ema_fast_period=self._int("ema_fast", 21),
+            ema_slow_period=self._int("ema_slow", 55),
+            atr_period=self._int("atr_period", 14),
+            adx_period=self._int("adx_period", 14),
+            donchian_period=self._int("donchian_period", 20),
+        )
+        # Indicadores do timeframe superior: só direção, sem gatilho de entrada.
+        self.htf_indicators = Indicators(
+            ema_fast_period=self._int("htf_ema_fast", 21),
+            ema_slow_period=self._int("htf_ema_slow", 55),
+            adx_period=self._int("htf_adx_period", 14),
+        )
+        self._htf_trend = ""
+        self.load_state()
+
+    def _htf_direction(self) -> str:
+        adx = self.htf_indicators.adx
+        adx_value = adx.get_last() if adx is not None else None
+        ema_fast = (
+            self.htf_indicators.ema_fast.get_last()
+            if self.htf_indicators.ema_fast
+            else None
+        )
+        ema_slow = (
+            self.htf_indicators.ema_slow.get_last()
+            if self.htf_indicators.ema_slow
+            else None
+        )
+        if (
+            adx is None
+            or adx_value is None
+            or adx.plus_di is None
+            or adx.minus_di is None
+            or ema_fast is None
+            or ema_slow is None
+        ):
+            return ""
+        threshold = self._num("htf_adx_threshold", 20.0)
+        if adx_value < threshold:
+            return ""
+        if ema_fast > ema_slow and adx.plus_di > adx.minus_di:
+            return "long"
+        if ema_fast < ema_slow and adx.minus_di > adx.plus_di:
+            return "short"
+        return ""
+
+    def on_higher_timeframe_candle(self, candle: Candle) -> None:
+        self.htf_indicators.update(candle)
+        if self.htf_indicators.is_ready():
+            self._htf_trend = self._htf_direction()
+
+    def _trend(self) -> tuple[bool, bool]:
+        adx = self.indicators.adx
+        adx_value = adx.get_last() if adx is not None else None
+        if adx is None or adx_value is None or adx.plus_di is None or adx.minus_di is None:
+            return False, False
+        ema_fast = self.indicators.ema_fast.get_last() if self.indicators.ema_fast else None
+        ema_slow = self.indicators.ema_slow.get_last() if self.indicators.ema_slow else None
+        if ema_fast is None or ema_slow is None:
+            return False, False
+        threshold = self._num("adx_threshold", 20.0)
+        strong = adx_value >= threshold
+        long_trend = strong and ema_fast > ema_slow and adx.plus_di > adx.minus_di
+        short_trend = strong and ema_fast < ema_slow and adx.minus_di > adx.plus_di
+        return long_trend, short_trend
+
+    def _reversal_confirmed(self, candle: Candle, side: str) -> bool:
+        if self._stop_out_side not in ("long", "short") or self._stop_out_side == side:
+            return False
+        window = self._int("reverse_confirm_candles", 3)
+        if window <= 0:
+            return False
+        if self._stop_out_ts and candle.timestamp > self._stop_out_ts:
+            elapsed_candles = (candle.timestamp - self._stop_out_ts) / 300_000
+            if elapsed_candles > window:
+                self._stop_out_side = ""
+                return False
+        ema_fast = self.indicators.ema_fast.get_last() if self.indicators.ema_fast else None
+        if ema_fast is None:
+            return False
+        if side == "long":
+            return candle.close > candle.open and candle.close > ema_fast
+        return candle.close < candle.open and candle.close < ema_fast
+
+    def _enter(self, candle: Candle, side: str, atr: float, reason: str) -> Signal:
+        multiplier = self._num("atr_multiplier_stop", 2.0)
+        stop = (
+            candle.close - atr * multiplier
+            if side == "long"
+            else candle.close + atr * multiplier
+        )
+        qty = self._sized_quantity(candle.close, stop, side=side)
+        if qty <= 0:
+            return Signal(SignalType.NONE, candle.close, reason="tamanho zero")
+        if side == "long":
+            result = self.engine.execute_buy(
+                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
+            )
+            signal_type = SignalType.BUY
+        else:
+            result = self.engine.execute_sell(
+                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
+            )
+            signal_type = SignalType.SELL
+        if result.success:
+            self.position = result.position
+            self._stop_out_side = ""
+            return Signal(signal_type, candle.close, qty, stop, reason)
+        return Signal(SignalType.NONE, candle.close, reason=result.message)
+
+    def on_candle_closed(self, candle: Candle) -> Signal:
+        vals = self.indicators.update(candle)
+        if not self.indicators.is_ready():
+            return Signal(SignalType.NONE, candle.close)
+
+        self._sync_position(candle)
+        atr = vals.get("atr") or 0.0
+        if self.position:
+            if self.position.side == "long":
+                self._trail_stop(
+                    candle.close,
+                    atr,
+                    self._num("trailing_atr_multiplier", 1.5),
+                )
+            else:
+                self._trail_stop_short(
+                    candle.close,
+                    atr,
+                    self._num("trailing_atr_multiplier", 1.5),
+                )
+            return Signal(SignalType.NONE, candle.close, reason="posicao aberta")
+
+        if not self._can_enter(candle.timestamp) or atr <= 0:
+            return Signal(SignalType.NONE, candle.close)
+
+        long_trend, short_trend = self._trend()
+        upper = vals.get("donchian_prev_upper")
+        lower = vals.get("donchian_prev_lower")
+        breakout_long = upper is not None and candle.close > upper
+        breakout_short = lower is not None and candle.close < lower
+        htf = self._htf_trend
+
+        # O 15 min manda na direção; o 5 min só pode operar a favor dele.
+        if htf == "long" and long_trend and (
+            breakout_long or self._reversal_confirmed(candle, "long")
+        ):
+            return self._enter(
+                candle, "long", atr, "tendencia 15m de alta confirmada no 5m"
+            )
+        if htf == "short" and short_trend and (
+            breakout_short or self._reversal_confirmed(candle, "short")
+        ):
+            return self._enter(
+                candle, "short", atr, "tendencia 15m de baixa confirmada no 5m"
+            )
+        return Signal(SignalType.NONE, candle.close)
+
+    def on_price_update(self, price: float) -> Signal:
+        self.position = self.db.get_open_position(self.strategy_id)
+        if self.position is None:
+            return Signal(SignalType.NONE, price)
+        atr = self.indicators.atr.get_last() if self.indicators.atr else None
+        multiplier = self._num("trailing_atr_multiplier", 1.5)
+        updated = (
+            self._trail_stop(price, atr, multiplier)
+            if self.position.side == "long"
+            else self._trail_stop_short(price, atr, multiplier)
+        )
+        if updated:
+            return Signal(
+                SignalType.UPDATE_STOP,
+                price,
+                stop_price=self.position.stop_price,
+                reason="trailing ATR atualizado pelo preço",
+            )
+        return Signal(SignalType.NONE, price)
+
+
 STRATEGY_CLASSES: dict[str, type[StrategyBase]] = {
     "ema_flow": EmaFlowStrategy,
     "supertrend_sar": SupertrendSarStrategy,
     "donchian_turtle": DonchianTurtleStrategy,
+    "trend_trail": TrendTrailStrategy,
 }
 
 

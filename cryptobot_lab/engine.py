@@ -182,11 +182,13 @@ class ExecutionEngine:
         database: Database,
         cost_calculator_factory: Callable[[str], CostCalculator | None] | None = None,
         demo_client_factory: Callable[[Any], Any] | None = None,
+        futures_client_factory: Callable[[Any], Any] | None = None,
     ):
         self.db = database
         self.wallet_manager = SimulatedWalletManager(database)
         self.cost_calculator_factory = cost_calculator_factory
         self.demo_client_factory = demo_client_factory
+        self.futures_client_factory = futures_client_factory
         self.logger = logging.getLogger("cryptobot_lab.engine")
 
     @staticmethod
@@ -231,6 +233,22 @@ class ExecutionEngine:
 
         return BinanceClient(settings)
 
+    def _build_futures_client(self, settings):
+        """Cria o cliente USD-M Futures (Demo ou Testnet)."""
+        if self.futures_client_factory is not None:
+            return self.futures_client_factory(settings)
+        from cryptobot_lab.futures_client import BinanceFuturesClient
+
+        return BinanceFuturesClient(settings)
+
+    @staticmethod
+    def _round_price(price: float, tick_size: float) -> float:
+        if tick_size <= 0:
+            return price
+        d = Decimal(str(price))
+        tick = Decimal(str(tick_size))
+        return float((d // tick) * tick)
+
     def _get_cost_calculator(self, symbol: str) -> CostCalculator | None:
         if self.cost_calculator_factory:
             return self.cost_calculator_factory(symbol)
@@ -274,6 +292,9 @@ class ExecutionEngine:
         except Exception:
             return None
         if settings.execution_mode != "demo":
+            return None
+        # O saldo Futures é contabilizado pela margem local; não espelhar o Spot.
+        if settings.execution_product == "usdm_futures":
             return None
 
         try:
@@ -720,6 +741,357 @@ class ExecutionEngine:
             wallet=self.db.load_wallet(),
         )
 
+    def _execute_futures_open(
+        self,
+        settings,
+        strategy_id: str,
+        symbol: str,
+        side: str,
+        price: float,
+        quantity: float | None,
+        usdt_amount: float | None,
+        stop_price: float,
+    ) -> ExecutionResult:
+        """Abre long ou short no USD-M Futures com STOP_MARKET na corretora."""
+        label = (
+            "Binance Futures Demo"
+            if settings.binance_environment == "demo"
+            else "Binance Futures Testnet"
+        )
+        if side not in ("long", "short"):
+            return ExecutionResult(False, "Direção inválida para posição Futures.")
+        if stop_price <= 0:
+            return ExecutionResult(
+                False, "Operação recusada: toda entrada precisa de stop loss."
+            )
+        if side == "long" and stop_price >= price:
+            return ExecutionResult(
+                False, "Operação recusada: em uma entrada long, o stop precisa ficar abaixo do preço."
+            )
+        if side == "short" and stop_price <= price:
+            return ExecutionResult(
+                False, "Operação recusada: em uma entrada short, o stop precisa ficar acima do preço."
+            )
+
+        try:
+            client = self._build_futures_client(settings)
+        except Exception as exc:
+            return ExecutionResult(False, f"Falha ao preparar cliente {label}: {exc}")
+        if not client.is_configured():
+            return ExecutionResult(False, "As chaves da API Futures não estão configuradas.")
+
+        if quantity is not None:
+            order_qty = quantity
+        elif usdt_amount is not None:
+            order_qty = usdt_amount / price
+        else:
+            return ExecutionResult(False, "Deve informar quantity ou usdt_amount")
+
+        filters = client.get_symbol_filters(symbol)
+        if not filters.get("success"):
+            return ExecutionResult(False, filters.get("message", "Falha ao consultar regras do par."))
+        rules = filters["data"]
+        if rules.get("status") and rules["status"] != "TRADING":
+            return ExecutionResult(False, f"O par {symbol} não está habilitado para negociação.")
+
+        order_qty = self._round_qty(order_qty, rules.get("market_step_size", rules["step_size"]))
+        if order_qty <= 0:
+            return ExecutionResult(False, "Quantidade inválida após arredondamento.")
+        if order_qty < rules.get("market_min_qty", rules["min_qty"]):
+            return ExecutionResult(
+                False, "A quantidade está abaixo do mínimo negociável no Futures."
+            )
+        notional = order_qty * price
+        if rules.get("min_notional") and notional < rules["min_notional"]:
+            return ExecutionResult(
+                False,
+                f"Ordem abaixo do mínimo de {label}: {notional:.2f} USDT "
+                f"< {rules['min_notional']:.2f}.",
+            )
+
+        wallet = self.db.load_wallet()
+        if wallet.available_balance < notional:
+            return ExecutionResult(
+                False,
+                f"Saldo local insuficiente: {wallet.available_balance:.2f} USDT para "
+                f"{notional:.2f} USDT de margem.",
+            )
+
+        configured = client.ensure_account_configuration(symbol, leverage=1)
+        if not configured.get("success"):
+            return ExecutionResult(False, configured.get("message", "Falha ao configurar a conta Futures."))
+
+        # Um stop antigo com closePosition poderia fechar a posição nova.
+        cleared = client.cancel_all_algo_orders(symbol)
+        if not cleared.get("success"):
+            return ExecutionResult(
+                False,
+                cleared.get("message", "Não foi possível limpar stops antigos do símbolo."),
+            )
+
+        order_side = "BUY" if side == "long" else "SELL"
+        stop_side = "SELL" if side == "long" else "BUY"
+        placed = client.place_market_order(symbol, order_side, order_qty)
+        if not placed.get("success"):
+            return ExecutionResult(False, placed.get("message", "Falha ao enviar ordem a mercado."))
+        fill = client.parse_order_fill(
+            placed["order"], rules["base_asset"], rules["quote_asset"]
+        )
+        if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
+            return ExecutionResult(False, f"{label} não executou a ordem.")
+        filled_qty = self._round_qty(
+            fill["executed_qty"], rules.get("market_step_size", rules["step_size"])
+        )
+        if filled_qty <= 0:
+            return ExecutionResult(False, "Quantidade executada inválida.")
+
+        stop_price = self._round_price(stop_price, rules["tick_size"])
+        stop = client.place_stop_market(symbol, stop_side, stop_price)
+        if not stop.get("success"):
+            close_side = "SELL" if side == "long" else "BUY"
+            closed = client.place_market_order(
+                symbol, close_side, filled_qty, reduce_only=True
+            )
+            if closed.get("success"):
+                return ExecutionResult(
+                    False,
+                    f"O stop não foi aceito ({stop.get('message')}); a posição foi "
+                    "fechada por segurança.",
+                )
+            return ExecutionResult(
+                False,
+                f"O stop não foi aceito ({stop.get('message')}) e a posição NÃO pôde "
+                "ser fechada automaticamente. Feche manualmente na Binance Futures.",
+            )
+
+        stop_order = stop.get("order", {})
+        stop_id = str(stop_order.get("algoId") or stop_order.get("orderId") or "")
+        now = self._order_time(fill.get("transact_time")) or datetime.now(
+            timezone.utc
+        ).isoformat(timespec="seconds")
+        position = Position(
+            id=0,
+            symbol=symbol,
+            side=side,
+            quantity=filled_qty,
+            entry_price=fill["avg_price"],
+            avg_entry_price=fill["avg_price"],
+            current_price=fill["avg_price"],
+            stop_price=stop_price,
+            take_profit_price=0.0,
+            strategy_id=strategy_id,
+            status="open",
+            opened_at=now,
+            closed_at="",
+            realized_pnl=0.0,
+            fees_paid=fill["fee_quote"],
+            exchange_stop_id=stop_id,
+        )
+        try:
+            position_id = self.db.create_position(position)
+            position = Position(**{**position.__dict__, "id": position_id})
+        except Exception as exc:
+            self.logger.exception("Ordem Futures executada sem registro local")
+            return ExecutionResult(
+                False,
+                f"{label} executou a ordem {fill['order_id']}, mas o app não gravou a "
+                f"posição: {exc}. A posição está protegida pelo stop {stop_id}.",
+            )
+
+        trade = Trade(
+            id=0,
+            position_id=position_id,
+            symbol=symbol,
+            side="buy" if side == "long" else "sell",
+            quantity=filled_qty,
+            price=fill["avg_price"],
+            fee=fill["fee_quote"],
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            total_cost=fill["fee_quote"],
+            is_entry=True,
+            executed_at=now,
+            strategy_id=strategy_id,
+            cost_breakdown={
+                "mode": "futures_demo",
+                "order_id": fill["order_id"],
+                "stop_id": stop_id,
+                "executed_qty": fill["executed_qty"],
+                "quote_qty": fill["quote_qty"],
+            },
+            exchange_order_id=f"futures:{fill['order_id']}",
+        )
+        self.db.create_trade(trade)
+        self.wallet_manager.reserve_margin(notional + fill["fee_quote"])
+
+        return ExecutionResult(
+            success=True,
+            message=(
+                f"{'Compra' if side == 'long' else 'Venda'} {label} executada: "
+                f"{filled_qty:.8f} {symbol} @ {fill['avg_price']:,.2f} "
+                f"(ordem {fill['order_id']}, stop {stop_id})"
+            ),
+            position=position,
+            trade=trade,
+            wallet=self.db.load_wallet(),
+        )
+
+    def _execute_futures_close(
+        self,
+        settings,
+        position: Position,
+        price: float,
+        quantity: float | None,
+        close_position: bool,
+    ) -> ExecutionResult:
+        """Fecha long/short no Futures com ordem reduceOnly a mercado."""
+        label = (
+            "Binance Futures Demo"
+            if settings.binance_environment == "demo"
+            else "Binance Futures Testnet"
+        )
+        try:
+            client = self._build_futures_client(settings)
+        except Exception as exc:
+            return ExecutionResult(False, f"Falha ao preparar cliente {label}: {exc}")
+        if not client.is_configured():
+            return ExecutionResult(False, "As chaves da API Futures não estão configuradas.")
+
+        filters = client.get_symbol_filters(position.symbol)
+        if not filters.get("success"):
+            return ExecutionResult(False, filters.get("message", "Falha ao consultar regras do par."))
+        rules = filters["data"]
+        close_qty = (
+            position.quantity
+            if close_position or quantity is None
+            else min(quantity, position.quantity)
+        )
+        close_qty = self._round_qty(
+            close_qty, rules.get("market_step_size", rules["step_size"])
+        )
+        if close_qty <= 0:
+            return ExecutionResult(False, "Quantidade de fechamento inválida.")
+        if close_qty < rules.get("market_min_qty", rules["min_qty"]):
+            return ExecutionResult(
+                False, "A quantidade de fechamento está abaixo do mínimo negociável."
+            )
+
+        cleared = client.cancel_all_algo_orders(position.symbol)
+        if not cleared.get("success"):
+            self.logger.warning(
+                f"Falha ao cancelar stops antigos de {position.symbol}: "
+                f"{cleared.get('message')}"
+            )
+
+        close_side = "SELL" if position.side == "long" else "BUY"
+        placed = client.place_market_order(
+            position.symbol, close_side, close_qty, reduce_only=True
+        )
+        if not placed.get("success"):
+            return ExecutionResult(False, placed.get("message", "Falha ao enviar ordem de fechamento."))
+        fill = client.parse_order_fill(
+            placed["order"], rules["base_asset"], rules["quote_asset"]
+        )
+        if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
+            return ExecutionResult(False, f"{label} não executou o fechamento.")
+
+        avg_price = fill["avg_price"]
+        gross_pnl = (
+            (avg_price - position.avg_entry_price) * fill["executed_qty"]
+            if position.side == "long"
+            else (position.avg_entry_price - avg_price) * fill["executed_qty"]
+        )
+        net_pnl = (
+            gross_pnl
+            - fill["fee_quote"]
+            - self._entry_fee_share(position, fill["executed_qty"])
+        )
+        remaining = position.quantity - fill["executed_qty"]
+        if remaining < rules["step_size"] or remaining <= 0:
+            remaining = 0.0
+
+        # O fechamento cancela o stop antigo; se sobrar posição, recoloca a proteção.
+        stop_id = "" if remaining <= 0 else position.exchange_stop_id
+        if remaining > 0:
+            stop_side = "SELL" if position.side == "long" else "BUY"
+            stop_price = self._round_price(position.stop_price, rules["tick_size"])
+            replaced = client.place_stop_market(
+                position.symbol, stop_side, stop_price
+            )
+            if replaced.get("success"):
+                stop_order = replaced.get("order", {})
+                stop_id = str(
+                    stop_order.get("algoId") or stop_order.get("orderId") or ""
+                )
+            else:
+                self.logger.warning(
+                    f"Fechamento parcial de {position.symbol}: stop não reposto na "
+                    f"Futures ({replaced.get('message')}). O stop local continua valendo."
+                )
+                stop_id = ""
+        now = self._order_time(fill.get("transact_time")) or datetime.now(
+            timezone.utc
+        ).isoformat(timespec="seconds")
+        updated = Position(
+            id=position.id,
+            symbol=position.symbol,
+            side=position.side,
+            quantity=remaining,
+            entry_price=position.entry_price,
+            avg_entry_price=position.avg_entry_price,
+            current_price=avg_price,
+            stop_price=position.stop_price,
+            take_profit_price=position.take_profit_price,
+            strategy_id=position.strategy_id,
+            status="closed" if remaining <= 0 else "open",
+            opened_at=position.opened_at,
+            closed_at=now if remaining <= 0 else "",
+            realized_pnl=position.realized_pnl + net_pnl,
+            fees_paid=position.fees_paid + fill["fee_quote"],
+            exchange_stop_id=stop_id,
+        )
+        self.db.update_position(updated)
+        released_margin = (
+            position.quantity * position.avg_entry_price + position.fees_paid
+            if remaining <= 0
+            else fill["executed_qty"] * position.avg_entry_price
+        )
+        self.wallet_manager.release_margin(released_margin, net_pnl)
+
+        trade = Trade(
+            id=0,
+            position_id=position.id,
+            symbol=position.symbol,
+            side="sell" if position.side == "long" else "buy",
+            quantity=fill["executed_qty"],
+            price=avg_price,
+            fee=fill["fee_quote"],
+            spread_cost=0.0,
+            slippage_cost=0.0,
+            total_cost=fill["fee_quote"],
+            is_entry=False,
+            executed_at=now,
+            strategy_id=position.strategy_id,
+            cost_breakdown={
+                "mode": "futures_demo",
+                "order_id": fill["order_id"],
+                "executed_qty": fill["executed_qty"],
+                "quote_qty": fill["quote_qty"],
+            },
+            exchange_order_id=f"futures:{fill['order_id']}",
+        )
+        self.db.create_trade(trade)
+        return ExecutionResult(
+            success=True,
+            message=(
+                f"Fechamento {label}: {fill['executed_qty']:.8f} {position.symbol} @ "
+                f"{avg_price:,.2f} | P&L: {net_pnl:.2f} USDT (ordem {fill['order_id']})"
+            ),
+            position=self.db.get_position(position.id),
+            trade=trade,
+            wallet=self.db.load_wallet(),
+        )
+
     def execute_buy(
         self,
         strategy_id: str,
@@ -755,6 +1127,25 @@ class ExecutionEngine:
 
         settings = self.db.load_settings()
         if settings.execution_mode == "demo":
+            if settings.execution_product == "usdm_futures":
+                if position and position.side == "short":
+                    return self._execute_futures_close(
+                        settings,
+                        position,
+                        price,
+                        quantity,
+                        close_position=quantity is None,
+                    )
+                return self._execute_futures_open(
+                    settings,
+                    strategy_id,
+                    symbol,
+                    "long",
+                    price,
+                    quantity,
+                    usdt_amount,
+                    stop_price,
+                )
             return self._execute_demo_buy(
                 settings, strategy_id, symbol, price, quantity, usdt_amount, stop_price
             )
@@ -990,6 +1381,28 @@ class ExecutionEngine:
         """
         settings = self.db.load_settings()
         if settings.execution_mode == "demo":
+            if settings.execution_product == "usdm_futures":
+                position = self.db.get_open_position(strategy_id)
+                if position and position.side == "long":
+                    return self._execute_futures_close(
+                        settings,
+                        position,
+                        price,
+                        quantity,
+                        close_position,
+                    )
+                if position and position.side == "short":
+                    return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
+                return self._execute_futures_open(
+                    settings,
+                    strategy_id,
+                    symbol,
+                    "short",
+                    price,
+                    quantity,
+                    None,
+                    stop_price,
+                )
             return self._execute_demo_sell(
                 settings, strategy_id, symbol, price, quantity, close_position, stop_price
             )
@@ -999,9 +1412,118 @@ class ExecutionEngine:
             return self._close_long_position(position, price, quantity, close_position, is_maker)
         if position and position.side == "short":
             return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
+        if stop_price <= 0:
+            return ExecutionResult(
+                False,
+                "Operação recusada: toda entrada precisa de stop loss.",
+            )
+        if stop_price <= price:
+            return ExecutionResult(
+                False,
+                "Operação recusada: em uma entrada short, o stop precisa ficar acima do preço.",
+            )
+        return self._open_simulated_short(
+            strategy_id, symbol, price, quantity, stop_price, is_maker
+        )
+
+    def _open_simulated_short(
+        self,
+        strategy_id: str,
+        symbol: str,
+        price: float,
+        quantity: float | None,
+        stop_price: float,
+        is_maker: bool = False,
+    ) -> ExecutionResult:
+        """Abre short na carteira simulada (sem margem real)."""
+        if quantity is None:
+            return ExecutionResult(False, "Deve informar quantity para abrir short.")
+        quantity = self._round_qty(quantity)
+        if quantity <= 0:
+            return ExecutionResult(False, "Quantidade inválida após arredondamento.")
+
+        notional = quantity * price
+        can_open, msg = self.wallet_manager.can_open_position(notional)
+        if not can_open:
+            return ExecutionResult(False, msg)
+
+        calculator = self._get_cost_calculator(symbol)
+        total_cost = 0.0
+        fee = 0.0
+        spread_cost = 0.0
+        slippage_cost = 0.0
+        cost_breakdown = None
+        if calculator:
+            leg = calculator.calculate_single_leg(
+                price=price, quantity=quantity, is_buy=False, is_maker=is_maker
+            )
+            fee = leg["fee"]
+            spread_cost = leg["spread_cost"]
+            slippage_cost = leg["slippage_cost"]
+            total_cost = leg["total_cost"]
+            cost_breakdown = CostBreakdown(
+                gross_value=0.0,
+                buy_fee=0.0,
+                sell_fee=fee,
+                spread_cost=spread_cost,
+                slippage_cost=slippage_cost,
+                total_costs=total_cost,
+                net_profit=-total_cost,
+                entry_price=price,
+                exit_price=0.0,
+                quantity=quantity,
+                side="sell",
+                is_maker=is_maker,
+                commission_used=leg["commission_used"],
+                spread_pct_used=leg["spread_pct"],
+                slippage_pct_used=0.0,
+            )
+        self.wallet_manager.reserve_margin(notional + total_cost)
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        position = Position(
+            id=0,
+            symbol=symbol,
+            side="short",
+            quantity=quantity,
+            entry_price=price,
+            avg_entry_price=price,
+            current_price=price,
+            stop_price=stop_price,
+            take_profit_price=0.0,
+            strategy_id=strategy_id,
+            status="open",
+            opened_at=now,
+            closed_at="",
+            realized_pnl=0.0,
+            fees_paid=total_cost,
+        )
+        position_id = self.db.create_position(position)
+        position = Position(**{**position.__dict__, "id": position_id})
+        trade = Trade(
+            id=0,
+            position_id=position_id,
+            symbol=symbol,
+            side="sell",
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            spread_cost=spread_cost,
+            slippage_cost=slippage_cost,
+            total_cost=total_cost,
+            is_entry=True,
+            executed_at=now,
+            strategy_id=strategy_id,
+            cost_breakdown=cost_breakdown.to_dict() if cost_breakdown else "",
+        )
+        self.db.create_trade(trade)
         return ExecutionResult(
-            False,
-            "Nenhuma posição long aberta para vender. Abrir short não é permitido.",
+            success=True,
+            message=f"Short simulado aberto: {quantity} {symbol} @ {price}",
+            position=position,
+            trade=trade,
+            wallet=self.db.load_wallet(),
+            cost_breakdown=cost_breakdown,
         )
 
     def _close_long_position(
@@ -1164,19 +1686,75 @@ class ExecutionEngine:
         else:
             return current_price >= position.stop_price
 
+    def _replace_futures_stop(
+        self, settings, position: Position, new_stop: float
+    ) -> tuple[bool, str, float, str]:
+        """Cria o novo STOP_MARKET antes de cancelar o antigo, sem ficar sem proteção."""
+        try:
+            client = self._build_futures_client(settings)
+            if not client.is_configured():
+                return False, "Chaves da API Futures não configuradas.", new_stop, ""
+            filters = client.get_symbol_filters(position.symbol)
+            if filters.get("success"):
+                new_stop = self._round_price(new_stop, filters["data"]["tick_size"])
+            stop_side = "SELL" if position.side == "long" else "BUY"
+            created = client.place_stop_market(position.symbol, stop_side, new_stop)
+            if not created.get("success"):
+                return False, created.get("message", "Falha ao criar novo stop."), new_stop, ""
+            order = created.get("order", {})
+            new_stop_id = str(order.get("algoId") or order.get("orderId") or "")
+            if position.exchange_stop_id:
+                cancelled = client.cancel_algo_order(
+                    position.symbol, position.exchange_stop_id
+                )
+                if not cancelled.get("success"):
+                    self.logger.warning(
+                        f"Novo stop {new_stop_id} criado, mas o stop antigo "
+                        f"{position.exchange_stop_id} não foi cancelado: "
+                        f"{cancelled.get('message')}"
+                    )
+            return True, "", new_stop, new_stop_id
+        except Exception as exc:
+            return False, str(exc), new_stop, ""
+
     def update_trailing_stop(self, strategy_id: str, new_stop: float) -> Position | None:
         """Atualiza trailing stop (só avança a favor da posição)."""
         position = self.db.get_open_position(strategy_id)
         if not position:
             return None
-        
-        if position.side == "long" and new_stop > position.stop_price:
-            updated = Position(**{**position.__dict__, "stop_price": new_stop})
-            self.db.update_position(updated)
-            return updated
-        elif position.side == "short" and new_stop < position.stop_price:
-            updated = Position(**{**position.__dict__, "stop_price": new_stop})
-            self.db.update_position(updated)
-            return updated
-        
-        return position  # Não atualiza se piorar o stop
+
+        if position.side == "long":
+            if new_stop <= position.stop_price:
+                return position
+        elif new_stop >= position.stop_price:
+            return position
+
+        new_stop_id = position.exchange_stop_id
+        try:
+            settings = self.db.load_settings()
+        except Exception:
+            settings = None
+        if (
+            settings is not None
+            and settings.execution_mode == "demo"
+            and settings.execution_product == "usdm_futures"
+        ):
+            ok, error, new_stop, new_stop_id = self._replace_futures_stop(
+                settings, position, new_stop
+            )
+            if not ok:
+                self.logger.error(
+                    f"Trailing stop não sincronizado na Futures: {error}. "
+                    "O stop local continua valendo."
+                )
+                return position
+
+        updated = Position(
+            **{
+                **position.__dict__,
+                "stop_price": new_stop,
+                "exchange_stop_id": new_stop_id,
+            }
+        )
+        self.db.update_position(updated)
+        return updated

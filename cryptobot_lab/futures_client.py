@@ -1,0 +1,365 @@
+"""Cliente para Binance USD-M Futures Demo (demo-fapi.binance.com).
+
+O Spot do projeto é long-only. Este cliente existe para a estratégia de
+tendência operar comprado e vendido no Futures Demo, com stop de proteção
+enviado à corretora como ordem condicional STOP_MARKET.
+"""
+
+import time
+from typing import Any, Callable
+
+from binance.client import Client
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+
+from cryptobot_lab.binance_client import RECV_WINDOW_MS, TIME_SYNC_INTERVAL_S
+from cryptobot_lab.database import Settings
+
+
+class BinanceFuturesClient:
+    """Acesso assinado ao USD-M Futures.
+
+    No Demo (``binance_environment == "demo"``) a mesma chave do Spot Demo vale
+    para o Futures. No Testnet são ambientes distintos e as chaves Futures vêm
+    de ``settings.futures_api_key`` / ``settings.futures_api_secret``.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        client_factory: Callable[..., Any] = Client,
+        timeout: int = 20,
+    ):
+        self.settings = settings
+        self.client = None
+        self._last_time_sync = 0.0
+        self._exchange_filters: dict[str, dict[str, Any]] = {}
+        if self.is_configured():
+            environment_kwargs = (
+                {"demo": True}
+                if settings.binance_environment == "demo"
+                else {"testnet": True}
+            )
+            self.client = client_factory(
+                settings.effective_futures_api_key,
+                settings.effective_futures_api_secret,
+                {"timeout": timeout},
+                ping=False,
+                **environment_kwargs,
+            )
+
+    def is_configured(self) -> bool:
+        return bool(
+            self.settings.effective_futures_api_key
+            and self.settings.effective_futures_api_secret
+        )
+
+    # ---------- infraestrutura ----------
+    def sync_time(self, force: bool = False) -> int:
+        if self.client is None:
+            return 0
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_time_sync
+            and (now - self._last_time_sync) < TIME_SYNC_INTERVAL_S
+        ):
+            return self.client.timestamp_offset
+        try:
+            started = time.time() * 1000
+            server_time = self.client.futures_time()["serverTime"]
+            finished = time.time() * 1000
+            local_time = (started + finished) / 2
+            self.client.timestamp_offset = int(round(server_time - local_time))
+            self._last_time_sync = now
+        except Exception:
+            pass
+        return self.client.timestamp_offset
+
+    def _signed_request(self, func: Callable[..., Any], **kwargs: Any) -> Any:
+        self.sync_time()
+        try:
+            return func(recvWindow=RECV_WINDOW_MS, **kwargs)
+        except BinanceAPIException as exc:
+            if exc.code != -1021:
+                raise
+            self.sync_time(force=True)
+            return func(recvWindow=RECV_WINDOW_MS, **kwargs)
+
+    @staticmethod
+    def _error_result(exc: Exception, action: str) -> dict[str, Any]:
+        if isinstance(exc, BinanceAPIException):
+            return {
+                "success": False,
+                "message": f"Erro da Binance Futures: {exc.message}",
+                "error_code": exc.code,
+            }
+        if isinstance(exc, BinanceRequestException):
+            return {
+                "success": False,
+                "message": f"Falha de rede ao acessar a Binance Futures: {exc}",
+            }
+        return {
+            "success": False,
+            "message": f"Erro inesperado ao {action} na Binance Futures: {exc}",
+        }
+
+    # ---------- conexão e conta ----------
+    def test_connection(self) -> dict[str, Any]:
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        label = (
+            "Futures Demo"
+            if self.settings.binance_environment == "demo"
+            else "Futures Testnet"
+        )
+        try:
+            self.client.futures_ping()
+            account = self._signed_request(self.client.futures_account)
+            can_trade = bool(account.get("canTrade", False))
+            position_mode = "desconhecido"
+            try:
+                mode = self._signed_request(self.client.futures_get_position_mode)
+                position_mode = "hedge" if mode.get("dualSidePosition") else "one-way"
+            except Exception:
+                pass
+            return {
+                "success": True,
+                "can_trade": can_trade,
+                "position_mode": position_mode,
+                "message": (
+                    f"{label} conectado ({position_mode}) e com permissão de negociação."
+                    if can_trade
+                    else f"{label} conectado para leitura; a chave não tem permissão de negociação."
+                ),
+            }
+        except Exception as exc:
+            return self._error_result(exc, "conectar")
+
+    def get_free_balance(self, asset: str = "USDT") -> dict[str, Any]:
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        try:
+            balances = self._signed_request(self.client.futures_account_balance)
+            for item in balances:
+                if item.get("asset") == asset:
+                    return {
+                        "success": True,
+                        "data": {
+                            "free": float(item.get("availableBalance", 0.0)),
+                            "total": float(item.get("balance", 0.0)),
+                        },
+                    }
+            return {"success": False, "message": f"Ativo {asset} não encontrado na conta Futures."}
+        except Exception as exc:
+            return self._error_result(exc, "consultar saldo")
+
+    def ensure_account_configuration(
+        self, symbol: str, leverage: int = 1
+    ) -> dict[str, Any]:
+        """Garante One-way + Isolated + alavancagem definida para o símbolo."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        try:
+            mode = self._signed_request(self.client.futures_get_position_mode)
+            if mode.get("dualSidePosition"):
+                self._signed_request(
+                    self.client.futures_change_position_mode, dualSidePosition="false"
+                )
+        except BinanceAPIException as exc:
+            if exc.code not in (-4059,):  # -4059: no need to change position side
+                return {
+                    "success": False,
+                    "message": (
+                        "A conta Futures está em Hedge Mode e não foi possível mudar para "
+                        "One-way. Feche posições/ordens e tente novamente."
+                    ),
+                    "error_code": exc.code,
+                }
+        except Exception as exc:
+            return self._error_result(exc, "configurar modo de posição")
+
+        try:
+            self._signed_request(
+                self.client.futures_change_margin_type,
+                symbol=symbol,
+                marginType="ISOLATED",
+            )
+        except BinanceAPIException as exc:
+            # -4046: a margem já está no tipo solicitado.
+            if exc.code != -4046:
+                return self._error_result(exc, "configurar margem isolada")
+        except Exception as exc:
+            return self._error_result(exc, "configurar margem isolada")
+
+        try:
+            self._signed_request(
+                self.client.futures_change_leverage, symbol=symbol, leverage=leverage
+            )
+        except Exception as exc:
+            return self._error_result(exc, "configurar alavancagem")
+        return {"success": True, "message": "Conta Futures configurada (One-way, Isolated)."}
+
+    # ---------- regras do símbolo ----------
+    def get_symbol_filters(self, symbol: str) -> dict[str, Any]:
+        if symbol in self._exchange_filters:
+            return {"success": True, "data": self._exchange_filters[symbol]}
+        try:
+            info = self.client.futures_exchange_info()
+        except Exception as exc:
+            return self._error_result(exc, "consultar regras do par")
+        for item in info.get("symbols", []):
+            if item.get("symbol") != symbol:
+                continue
+            filters = {entry.get("filterType"): entry for entry in item.get("filters", [])}
+            price_filter = filters.get("PRICE_FILTER", {})
+            lot_size = filters.get("LOT_SIZE", {})
+            market_lot = filters.get("MARKET_LOT_SIZE", {})
+            min_notional = filters.get("MIN_NOTIONAL", {})
+            data = {
+                "symbol": symbol,
+                "base_asset": item.get("baseAsset", ""),
+                "quote_asset": item.get("quoteAsset", "USDT"),
+                "status": item.get("status", ""),
+                "step_size": float(lot_size.get("stepSize", "0.001")),
+                "min_qty": float(lot_size.get("minQty", "0")),
+                "market_step_size": float(
+                    market_lot.get("stepSize", lot_size.get("stepSize", "0.001"))
+                ),
+                "market_min_qty": float(
+                    market_lot.get("minQty", lot_size.get("minQty", "0"))
+                ),
+                "tick_size": float(price_filter.get("tickSize", "0.01")),
+                "min_notional": float(min_notional.get("notional", "0")),
+            }
+            self._exchange_filters[symbol] = data
+            return {"success": True, "data": data}
+        return {"success": False, "message": f"Par {symbol} não encontrado no Futures."}
+
+    # ---------- ordens ----------
+    def place_market_order(
+        self,
+        symbol: str,
+        side: str,
+        quantity: float,
+        reduce_only: bool = False,
+    ) -> dict[str, Any]:
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        params: dict[str, Any] = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "type": "MARKET",
+            "quantity": f"{quantity:.8f}".rstrip("0").rstrip("."),
+            "newOrderRespType": "RESULT",
+        }
+        if reduce_only:
+            params["reduceOnly"] = "true"
+        try:
+            order = self._signed_request(self.client.futures_create_order, **params)
+            return {"success": True, "order": order}
+        except Exception as exc:
+            return self._error_result(exc, "enviar ordem a mercado")
+
+    def place_stop_market(
+        self,
+        symbol: str,
+        side: str,
+        stop_price: float,
+        close_position: bool = True,
+    ) -> dict[str, Any]:
+        """Cria STOP_MARKET de proteção. closePosition fecha a posição inteira."""
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        params: dict[str, Any] = {
+            "algoType": "CONDITIONAL",
+            "symbol": symbol,
+            "side": side.upper(),
+            "type": "STOP_MARKET",
+            "triggerPrice": f"{stop_price:.8f}".rstrip("0").rstrip("."),
+            "workingType": "MARK_PRICE",
+            "priceProtect": "TRUE",
+        }
+        if close_position:
+            params["closePosition"] = "true"
+        try:
+            order = self._signed_request(
+                self.client.futures_create_algo_order, **params
+            )
+            return {"success": True, "order": order}
+        except Exception as exc:
+            return self._error_result(exc, "enviar stop de proteção")
+
+    def cancel_algo_order(self, symbol: str, algo_id: str | int) -> dict[str, Any]:
+        try:
+            self._signed_request(
+                self.client.futures_cancel_algo_order,
+                symbol=symbol,
+                algoId=int(algo_id),
+            )
+            return {"success": True}
+        except Exception as exc:
+            return self._error_result(exc, "cancelar stop")
+
+    def cancel_all_algo_orders(self, symbol: str) -> dict[str, Any]:
+        try:
+            self._signed_request(
+                self.client.futures_cancel_all_algo_open_orders, symbol=symbol
+            )
+            return {"success": True}
+        except Exception as exc:
+            return self._error_result(exc, "cancelar stops")
+
+    def get_open_algo_orders(self, symbol: str) -> dict[str, Any]:
+        try:
+            orders = self._signed_request(
+                self.client.futures_get_open_algo_orders, symbol=symbol
+            )
+            return {"success": True, "orders": orders}
+        except Exception as exc:
+            return self._error_result(exc, "consultar stops abertos")
+
+    def get_position(self, symbol: str) -> dict[str, Any]:
+        try:
+            positions = self._signed_request(
+                self.client.futures_position_information, symbol=symbol
+            )
+            for item in positions:
+                if item.get("symbol") == symbol:
+                    return {"success": True, "data": item}
+            return {"success": False, "message": f"Posição de {symbol} não encontrada."}
+        except Exception as exc:
+            return self._error_result(exc, "consultar posição")
+
+    @staticmethod
+    def parse_order_fill(
+        order: dict[str, Any], base_asset: str = "", quote_asset: str = "USDT"
+    ) -> dict[str, Any]:
+        """Extrai quantidade, preço médio e comissão em USDT da resposta."""
+        executed_qty = float(order.get("executedQty", 0.0) or 0.0)
+        avg_price = float(order.get("avgPrice", 0.0) or 0.0)
+        if avg_price <= 0 and executed_qty > 0:
+            cum_quote = float(order.get("cumQuote", 0.0) or 0.0)
+            if cum_quote > 0:
+                avg_price = cum_quote / executed_qty
+        fee_quote = 0.0
+        base_commission = 0.0
+        for fill in order.get("fills", []) or []:
+            commission = float(fill.get("commission", 0.0) or 0.0)
+            asset = str(fill.get("commissionAsset", ""))
+            if asset == quote_asset:
+                fee_quote += commission
+            elif base_asset and asset == base_asset:
+                base_commission += commission
+        if base_commission and avg_price > 0:
+            fee_quote += base_commission * avg_price
+        return {
+            "order_id": str(order.get("orderId", "")),
+            "client_order_id": str(order.get("clientOrderId", "")),
+            "executed_qty": executed_qty,
+            "avg_price": avg_price,
+            "quote_qty": float(order.get("cumQuote", 0.0) or 0.0),
+            "fee_quote": fee_quote,
+            "base_commission": base_commission,
+            "transact_time": order.get("updateTime") or order.get("time"),
+            "status": order.get("status", ""),
+        }

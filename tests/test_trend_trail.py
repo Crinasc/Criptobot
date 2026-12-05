@@ -1,0 +1,131 @@
+"""Testes do filtro de 15 min e da estratégia de tendência 5m."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from cryptobot_lab.database import Database
+from cryptobot_lab.engine import ExecutionEngine
+from cryptobot_lab.indicators import Candle
+from cryptobot_lab.strategy import SignalType, TrendTrailStrategy
+
+
+BASE_TS = 1_700_000_000_000
+
+
+def _candle(timestamp, close, step=10.0, volume=100.0, bearish=False):
+    open_price = close + step / 2 if bearish else close - step / 2
+    return Candle(
+        timestamp=timestamp,
+        open=open_price,
+        high=max(open_price, close) + step,
+        low=min(open_price, close) - step,
+        close=close,
+        volume=volume,
+    )
+
+
+class TrendTrailTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.temp_dir.name) / "trend.db")
+        self.db.initialize()
+        self.engine = ExecutionEngine(self.db)
+        self.strategy = TrendTrailStrategy(self.db, self.engine)
+        self.strategy.entries_enabled = False
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _feed_htf(self, direction: str, count: int = 120):
+        step = 20.0 if direction == "up" else -20.0
+        for index in range(count):
+            close = 50000.0 + index * step
+            self.strategy.on_higher_timeframe_candle(
+                _candle(
+                    BASE_TS + index * 900_000,
+                    close,
+                    step=30.0,
+                    bearish=direction == "down",
+                )
+            )
+        self.assertEqual(self.strategy._htf_trend, "long" if direction == "up" else "short")
+
+    def _feed_5m(self, direction: str, count: int = 120):
+        step = 10.0 if direction == "up" else -10.0
+        for index in range(count):
+            close = 50000.0 + index * step
+            self.strategy.on_candle_closed(
+                _candle(
+                    BASE_TS + index * 300_000,
+                    close,
+                    step=8.0,
+                    bearish=direction == "down",
+                )
+            )
+        self.assertTrue(self.strategy.indicators.is_ready())
+
+    def _breakout_candle(self, direction: str) -> Candle:
+        values = self.strategy.indicators.get_values()
+        timestamp = BASE_TS + 130 * 300_000
+        if direction == "up":
+            close = values["donchian_upper"] + 5.0
+            return _candle(timestamp, close, step=8.0)
+        close = values["donchian_lower"] - 5.0
+        return _candle(timestamp, close, step=8.0, bearish=True)
+
+    def test_htf_uptrend_blocks_short_breakdown(self):
+        self._feed_htf("up")
+        self._feed_5m("down")
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(self._breakout_candle("down"))
+
+        self.assertEqual(signal.type, SignalType.NONE)
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
+
+    def test_htf_uptrend_allows_long_breakout(self):
+        self._feed_htf("up")
+        self._feed_5m("up")
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(self._breakout_candle("up"))
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        position = self.db.get_open_position("trend_trail")
+        self.assertIsNotNone(position)
+        self.assertEqual(position.side, "long")
+        self.assertLess(position.stop_price, position.entry_price)
+
+    def test_htf_downtrend_allows_short_breakdown(self):
+        self._feed_htf("down")
+        self._feed_5m("down")
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(self._breakout_candle("down"))
+
+        self.assertEqual(signal.type, SignalType.SELL)
+        position = self.db.get_open_position("trend_trail")
+        self.assertIsNotNone(position)
+        self.assertEqual(position.side, "short")
+        self.assertGreater(position.stop_price, position.entry_price)
+
+    def test_reversal_confirmation_requires_opposite_stop_and_window(self):
+        self._feed_5m("down")
+        ema_fast = self.strategy.indicators.ema_fast.get_last()
+        candle = _candle(
+            BASE_TS + 130 * 300_000, ema_fast - 100.0, step=20.0, bearish=True
+        )
+        self.strategy._stop_out_side = "long"
+        self.strategy._stop_out_ts = candle.timestamp - 300_000
+
+        self.assertTrue(self.strategy._reversal_confirmed(candle, "short"))
+        self.assertFalse(self.strategy._reversal_confirmed(candle, "long"))
+
+        self.strategy._stop_out_ts = candle.timestamp - 4 * 300_000
+        self.assertFalse(self.strategy._reversal_confirmed(candle, "short"))
+        self.assertEqual(self.strategy._stop_out_side, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

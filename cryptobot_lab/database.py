@@ -34,6 +34,29 @@ class Settings:
     futures_can_trade: bool = False
     futures_last_checked_at: str = ""
 
+    @property
+    def effective_futures_api_key(self) -> str:
+        """Chave usada no Futures.
+
+        No Demo a chave é única para Spot e Futures; no Testnet o Futures tem
+        ambiente e chaves próprios. Uma chave Futures explícita tem prioridade.
+        """
+        explicit = self.futures_api_key.strip()
+        if explicit:
+            return explicit
+        if self.binance_environment == "demo":
+            return self.binance_api_key.strip()
+        return ""
+
+    @property
+    def effective_futures_api_secret(self) -> str:
+        explicit = self.futures_api_secret.strip()
+        if explicit:
+            return explicit
+        if self.binance_environment == "demo":
+            return self.binance_api_secret.strip()
+        return ""
+
     def validate(self) -> None:
         if not isinstance(self.binance_api_key, str) or not isinstance(self.binance_api_secret, str):
             raise ValueError("As chaves da Binance devem ser texto válido.")
@@ -84,7 +107,7 @@ class Settings:
             raise ValueError("Futures API Key deve ter pelo menos 20 caracteres.")
         if futures_secret and len(futures_secret) < 20:
             raise ValueError("Futures API Secret deve ter pelo menos 20 caracteres.")
-        if not futures_key and self.futures_connected:
+        if not futures_key and self.futures_connected and not self.effective_futures_api_key:
             raise ValueError("Não é possível marcar Futures como conectado sem chaves.")
         if self.futures_can_trade and not self.futures_connected:
             raise ValueError("Permissão de negociação Futures exige conexão validada.")
@@ -130,6 +153,8 @@ class Position:
     closed_at: str = ""
     realized_pnl: float = 0.0
     fees_paid: float = 0.0
+    # ID da ordem STOP_MARKET (algo) que protege a posição no Futures.
+    exchange_stop_id: str = ""
 
     def validate(self) -> None:
         if self.side not in ("long", "short"):
@@ -251,6 +276,7 @@ class Database:
                 "execution_mode": "TEXT NOT NULL DEFAULT 'simulated'",
                 "bot_enabled": "INTEGER NOT NULL DEFAULT 0",
                 "strategies_seeded": "INTEGER NOT NULL DEFAULT 0",
+                "trend_trail_seeded": "INTEGER NOT NULL DEFAULT 0",
                 "execution_product": "TEXT NOT NULL DEFAULT 'spot'",
                 "futures_api_key": "TEXT NOT NULL DEFAULT ''",
                 "futures_api_secret": "TEXT NOT NULL DEFAULT ''",
@@ -319,9 +345,18 @@ class Database:
                     opened_at TEXT NOT NULL DEFAULT '',
                     closed_at TEXT NOT NULL DEFAULT '',
                     realized_pnl REAL NOT NULL DEFAULT 0.0,
-                    fees_paid REAL NOT NULL DEFAULT 0.0
+                    fees_paid REAL NOT NULL DEFAULT 0.0,
+                    exchange_stop_id TEXT NOT NULL DEFAULT ''
                 )
             """)
+            position_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(positions)").fetchall()
+            }
+            if "exchange_stop_id" not in position_columns:
+                connection.execute(
+                    "ALTER TABLE positions ADD COLUMN exchange_stop_id TEXT NOT NULL DEFAULT ''"
+                )
 
             # Histórico de trades
             connection.execute("""
@@ -449,6 +484,51 @@ class Database:
                     "UPDATE settings SET strategies_seeded = 1 WHERE id = 1"
                 )
                 self._event(connection, "Sistema", "Banco local inicializado.")
+
+            # Estratégia principal nova: entra uma vez, mesmo em bancos antigos.
+            # Depois disso, excluir continua sendo definitivo.
+            trend_seeded = connection.execute(
+                "SELECT trend_trail_seeded FROM settings WHERE id = 1"
+            ).fetchone()
+            if not trend_seeded or not trend_seeded["trend_trail_seeded"]:
+                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                connection.execute(
+                    """INSERT OR IGNORE INTO strategies
+                       (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        "trend_trail",
+                        "Trend Following 5m + Trailing ATR",
+                        0,
+                        "BTCUSDT",
+                        "5m",
+                        json.dumps(
+                            {
+                                "ema_fast": 21,
+                                "ema_slow": 55,
+                                "atr_period": 14,
+                                "adx_period": 14,
+                                "adx_threshold": 20.0,
+                                "donchian_period": 20,
+                                "higher_timeframe": "15m",
+                                "htf_ema_fast": 21,
+                                "htf_ema_slow": 55,
+                                "htf_adx_period": 14,
+                                "htf_adx_threshold": 20.0,
+                                "atr_multiplier_stop": 2.0,
+                                "trailing_atr_multiplier": 1.5,
+                                "reverse_confirm_candles": 3,
+                                "risk_per_trade_pct": 1.0,
+                                "max_position_pct": 20.0,
+                            }
+                        ),
+                        now,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE settings SET trend_trail_seeded = 1 WHERE id = 1"
+                )
 
     def load_settings(self) -> Settings:
         with self.connection() as connection:
@@ -590,7 +670,8 @@ class Database:
             raise ValueError("Modo de execução inválido.")
         with self.connection() as connection:
             current = connection.execute(
-                "SELECT execution_mode, binance_environment FROM settings WHERE id = 1"
+                "SELECT execution_mode, binance_environment, execution_product "
+                "FROM settings WHERE id = 1"
             ).fetchone()
             if current is None:
                 raise RuntimeError("As configurações locais não foram inicializadas.")
@@ -610,9 +691,13 @@ class Database:
                 (mode,),
             )
             environment_label = (
-                "Binance Demo"
-                if current["binance_environment"] == "demo"
-                else "Binance Testnet"
+                "Binance Futures Demo"
+                if current["execution_product"] == "usdm_futures"
+                else (
+                    "Binance Demo"
+                    if current["binance_environment"] == "demo"
+                    else "Binance Testnet"
+                )
             )
             label = (
                 f"{environment_label} (ordens de teste)"
@@ -735,8 +820,8 @@ class Database:
                 """INSERT INTO positions
                    (symbol, side, quantity, entry_price, avg_entry_price, current_price,
                     stop_price, take_profit_price, strategy_id, status, opened_at, closed_at,
-                    realized_pnl, fees_paid)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    realized_pnl, fees_paid, exchange_stop_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     position.symbol,
                     position.side,
@@ -752,6 +837,7 @@ class Database:
                     position.closed_at,
                     position.realized_pnl,
                     position.fees_paid,
+                    position.exchange_stop_id,
                 ),
             )
             self._event(connection, "Posição", f"Nova posição {position.side} {position.symbol} aberta.")
@@ -775,7 +861,8 @@ class Database:
                        opened_at = ?,
                        closed_at = ?,
                        realized_pnl = ?,
-                       fees_paid = ?
+                       fees_paid = ?,
+                       exchange_stop_id = ?
                    WHERE id = ?""",
                 (
                     position.symbol,
@@ -792,20 +879,15 @@ class Database:
                     position.closed_at,
                     position.realized_pnl,
                     position.fees_paid,
+                    position.exchange_stop_id,
                     position.id,
                 ),
             )
             if position.status in ("closed", "stopped"):
                 self._event(connection, "Posição", f"Posição {position.id} {position.status}.")
 
-    def get_open_position(self, strategy_id: str) -> Position | None:
-        with self.connection() as connection:
-            row = connection.execute(
-                "SELECT * FROM positions WHERE strategy_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
-                (strategy_id,)
-            ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _position_from_row(row: sqlite3.Row) -> Position:
         keys = set(row.keys())
         return Position(
             id=row["id"],
@@ -823,7 +905,20 @@ class Database:
             closed_at=row["closed_at"],
             realized_pnl=row["realized_pnl"],
             fees_paid=row["fees_paid"],
+            exchange_stop_id=(
+                row["exchange_stop_id"] if "exchange_stop_id" in keys else ""
+            ),
         )
+
+    def get_open_position(self, strategy_id: str) -> Position | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM positions WHERE strategy_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (strategy_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return self._position_from_row(row)
 
     def has_open_position_for_symbol(self, symbol: str, exclude_strategy_id: str = "") -> bool:
         """Verifica se existe qualquer posição aberta para o símbolo (trava global de 1 posição por símbolo)."""
@@ -862,24 +957,7 @@ class Database:
             row = connection.execute("SELECT * FROM positions WHERE id = ?", (position_id,)).fetchone()
         if row is None:
             return None
-        keys = set(row.keys())
-        return Position(
-            id=row["id"],
-            symbol=row["symbol"],
-            side=row["side"],
-            quantity=row["quantity"],
-            entry_price=row["entry_price"],
-            avg_entry_price=row["avg_entry_price"],
-            current_price=row["current_price"],
-            stop_price=row["stop_price"],
-            take_profit_price=row["take_profit_price"],
-            strategy_id=row["strategy_id"],
-            status=row["status"],
-            opened_at=row["opened_at"],
-            closed_at=row["closed_at"],
-            realized_pnl=row["realized_pnl"],
-            fees_paid=row["fees_paid"],
-        )
+        return self._position_from_row(row)
 
     def get_all_positions(self, strategy_id: str | None = None) -> list[Position]:
         with self.connection() as connection:
@@ -892,24 +970,7 @@ class Database:
                 rows = connection.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
         positions = []
         for row in rows:
-            keys = set(row.keys())
-            positions.append(Position(
-                id=row["id"],
-                symbol=row["symbol"],
-                side=row["side"],
-                quantity=row["quantity"],
-                entry_price=row["entry_price"],
-                avg_entry_price=row["avg_entry_price"],
-                current_price=row["current_price"],
-                stop_price=row["stop_price"],
-                take_profit_price=row["take_profit_price"],
-                strategy_id=row["strategy_id"],
-                status=row["status"],
-                opened_at=row["opened_at"],
-                closed_at=row["closed_at"],
-                realized_pnl=row["realized_pnl"],
-                fees_paid=row["fees_paid"],
-            ))
+            positions.append(self._position_from_row(row))
         return positions
 
     # ==================== TRADES ====================

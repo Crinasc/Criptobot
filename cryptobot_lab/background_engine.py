@@ -59,6 +59,7 @@ class BackgroundEngine:
         # Cliente Binance para dados de mercado (público, não precisa de API key)
         self.market_client = None
         self._market_environment = settings.binance_environment
+        self._market_product = settings.execution_product
         self._init_market_client()
 
         # Engine de execução
@@ -175,7 +176,7 @@ class BackgroundEngine:
             return None
 
     def _init_market_client(self):
-        """Inicializa cliente público no mesmo ambiente Spot ativo."""
+        """Inicializa cliente público no ambiente ativo (Spot ou Futures)."""
         try:
             # Cliente sem autenticação para dados públicos
             from binance.client import Client
@@ -192,6 +193,7 @@ class BackgroundEngine:
                 **environment_kwargs,
             )
             self._market_environment = self.settings.binance_environment
+            self._market_product = self.settings.execution_product
             # python-binance usa requests internamente; garantimos timeout padrão.
             if hasattr(self.market_client, "session"):
                 self.market_client.session.request = self._wrap_requests_timeout(
@@ -200,6 +202,21 @@ class BackgroundEngine:
         except Exception as e:
             self.logger.warning(f"Falha ao criar cliente de mercado público: {e}")
             self.market_client = None
+
+    def _fetch_klines(self, symbol: str, timeframe: str, limit: int):
+        """Busca candles no mercado ativo (Spot ou USD-M Futures)."""
+        if self._market_product == "usdm_futures":
+            return self.market_client.futures_klines(
+                symbol=symbol, interval=timeframe, limit=limit
+            )
+        return self.market_client.get_klines(
+            symbol=symbol, interval=timeframe, limit=limit
+        )
+
+    def _fetch_ticker(self, symbol: str):
+        if self._market_product == "usdm_futures":
+            return self.market_client.futures_symbol_ticker(symbol=symbol)
+        return self.market_client.get_symbol_ticker(symbol=symbol)
 
     @staticmethod
     def _wrap_requests_timeout(original, timeout: int):
@@ -223,7 +240,10 @@ class BackgroundEngine:
             try:
                 settings = self.db.load_settings()
                 bot_enabled = settings.bot_enabled
-                if settings.binance_environment != self._market_environment:
+                if (
+                    settings.binance_environment != self._market_environment
+                    or settings.execution_product != self._market_product
+                ):
                     self.settings = settings
                     self._init_market_client()
                 else:
@@ -340,9 +360,9 @@ class BackgroundEngine:
             return None
 
         try:
-            klines = self.market_client.get_klines(
+            klines = self._fetch_klines(
                 symbol=strategy.config.symbol,
-                interval=strategy.config.timeframe or "5m",
+                timeframe=strategy.config.timeframe or "5m",
                 limit=250,
             )
         except Exception as e:
@@ -367,7 +387,35 @@ class BackgroundEngine:
             f"[{strategy.strategy_id}] Warm-up com {len(warm)} candles; "
             f"indicadores prontos={strategy.indicators.is_ready()}."
         )
+        self._warm_up_higher_timeframe(strategy)
         return self._candle_from_kline(closed[-1])
+
+    def _warm_up_higher_timeframe(self, strategy) -> None:
+        """Aquece o filtro de direção do timeframe superior (ex.: 15m)."""
+        higher = getattr(strategy, "higher_timeframe", "")
+        if not higher or not self.market_client or not strategy.config:
+            return
+        try:
+            klines = self._fetch_klines(
+                symbol=strategy.config.symbol,
+                timeframe=higher,
+                limit=250,
+            )
+        except Exception as e:
+            self.logger.warning(
+                f"Falha ao buscar histórico {higher} para {strategy.strategy_id}: {e}"
+            )
+            return
+        if len(klines) < 2:
+            return
+        closed = klines[:-1]
+        for kline in closed:
+            strategy.on_higher_timeframe_candle(self._candle_from_kline(kline))
+        strategy._htf_last_ts = int(closed[-1][0])
+        self.logger.info(
+            f"[{strategy.strategy_id}] Warm-up {higher} com {len(closed)} candles; "
+            f"direção={getattr(strategy, '_htf_trend', '') or 'indefinida'}."
+        )
 
     @staticmethod
     def _candle_from_kline(kline) -> Candle:
@@ -460,7 +508,7 @@ class BackgroundEngine:
         prices: dict[str, float] = {}
         for symbol in self._tracked_symbols():
             try:
-                ticker = self.market_client.get_symbol_ticker(symbol=symbol)
+                ticker = self._fetch_ticker(symbol)
                 prices[symbol] = float(ticker["price"])
             except Exception as e:
                 self.logger.warning(f"Falha ao atualizar preço de {symbol}: {e}")
@@ -553,9 +601,15 @@ class BackgroundEngine:
                 fill = candle.open
             elif position.side == "short" and candle.open > fill:
                 fill = candle.open
-            self._close_at_stop(position, fill, "stop no candle")
+            self._close_at_stop(position, fill, "stop no candle", candle.timestamp)
 
-    def _close_at_stop(self, position: Position, price: float, reason: str) -> None:
+    def _close_at_stop(
+        self,
+        position: Position,
+        price: float,
+        reason: str,
+        candle_timestamp: int = 0,
+    ) -> None:
         try:
             if position.side == "long":
                 result = self.engine.execute_sell(
@@ -583,6 +637,7 @@ class BackgroundEngine:
             strategy = self.strategies.get(position.strategy_id)
             if strategy is not None:
                 strategy.position = None
+                strategy.notify_stop_out(position.side, candle_timestamp)
         else:
             self.logger.error(
                 f"Stop da posição #{position.id} não executou: {result.message}"
@@ -596,9 +651,9 @@ class BackgroundEngine:
             return None
 
         try:
-            klines = self.market_client.get_klines(
+            klines = self._fetch_klines(
                 symbol=symbol,
-                interval=timeframe,
+                timeframe=timeframe,
                 limit=2,
             )
             if len(klines) >= 2:
@@ -609,13 +664,34 @@ class BackgroundEngine:
 
         return None
 
+    @staticmethod
+    def _timeframe_minutes(timeframe: str) -> int:
+        value = (timeframe or "5m").strip().lower()
+        try:
+            if value.endswith("m"):
+                return int(value[:-1])
+            if value.endswith("h"):
+                return int(value[:-1]) * 60
+            if value.endswith("d"):
+                return int(value[:-1]) * 1440
+        except ValueError:
+            pass
+        return 5
+
     def _check_and_process_candle(self):
         """Verifica se há candle fechado novo em cada símbolo/timeframe ativo."""
-        streams = {
-            (strategy.symbol, strategy.timeframe)
-            for strategy in self.strategies.values()
-        }
-        for symbol, timeframe in sorted(streams):
+        streams = set()
+        for strategy in self.strategies.values():
+            streams.add((strategy.symbol, strategy.timeframe))
+            higher = getattr(strategy, "higher_timeframe", "")
+            if higher:
+                streams.add((strategy.symbol, higher))
+        # Timeframes maiores primeiro: o 15m define a direção antes do 5m.
+        ordered = sorted(
+            streams,
+            key=lambda item: (-self._timeframe_minutes(item[1]), item[0], item[1]),
+        )
+        for symbol, timeframe in ordered:
             candle = self._fetch_closed_candle(symbol, timeframe)
             if candle is None:
                 continue
@@ -638,6 +714,22 @@ class BackgroundEngine:
 
         with self._lock:
             self._enforce_candle_stops(candle, symbol)
+
+            # Atualiza primeiro o filtro de direção do timeframe superior.
+            for strategy in list(self.strategies.values()):
+                higher = getattr(strategy, "higher_timeframe", "")
+                if strategy.symbol != symbol or higher != timeframe:
+                    continue
+                if candle.timestamp <= getattr(strategy, "_htf_last_ts", 0):
+                    continue
+                try:
+                    strategy.on_higher_timeframe_candle(candle)
+                    strategy._htf_last_ts = candle.timestamp
+                except Exception as e:
+                    self.logger.exception(
+                        f"Erro ao atualizar filtro {higher} da estratégia "
+                        f"{strategy.strategy_id}: {e}"
+                    )
 
             for strategy_id, strategy in list(self.strategies.items()):
                 if strategy.symbol != symbol or strategy.timeframe != timeframe:

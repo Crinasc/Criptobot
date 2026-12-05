@@ -1,6 +1,6 @@
 # CryptoBot Lab
 
-Aplicação local em Python + Streamlit com visual inspirado na Binance para configurar, validar e acompanhar contas **Spot Demo/Testnet** (ambientes de teste, sem dinheiro real).
+Aplicação local em Python + Streamlit com visual inspirado na Binance para configurar, validar e acompanhar contas **Spot Demo/Testnet** e **USD-M Futures Demo** (ambientes de teste, sem dinheiro real).
 
 ## Estrutura do projeto
 
@@ -58,10 +58,27 @@ O SQLite, o histórico local e as chaves da API ficam fora do repositório, em `
 
 ## Como conectar no Binance Demo
 
+Em **Configurações**, escolha primeiro o **Produto**: Spot ou USD-M Futures. No **Demo**, a mesma chave atende Spot e Futures; no **Testnet**, Spot e Futures são ambientes distintos e usam chaves próprias.
+
+### Spot Demo/Testnet
+
 1. Crie suas chaves (tipo HMAC) em: https://demo.binance.com/pt-BR/my/settings/api-management
 2. Habilite **Leitura** e **Spot & Margin Trading**
 3. No menu lateral, abra **Configurações**
 4. Cole sua **API Key** e **API Secret** e clique em **Salvar e testar**
+
+### USD-M Futures Demo
+
+1. Acesse https://demo.binance.com/en/futures e abra **API Management** no menu da conta
+2. Use a **mesma chave do Spot Demo** (não é preciso criar outra) e edite as permissões
+3. Habilite **Reading** e **Enable Futures**
+4. Em **Configurações**, selecione o produto **USD-M Futures**, cole a chave do Demo e clique em **Salvar e testar Spot + Futures**
+
+O motor usa **One-way**, margem **Isolated** e alavancagem **1×** na conta Futures. No modo Futures Demo, toda entrada envia uma ordem `MARKET` e um `STOP_MARKET` de proteção para a corretora; o trailing substitui essa ordem quando o stop sobe (long) ou desce (short).
+
+### Futures Testnet (opcional)
+
+O Futures Testnet é um ambiente separado do Spot Testnet. Crie a chave em https://testnet.binancefuture.com com **Reading** e **Futures** e informe em **Configurações** com o produto USD-M Futures e o ambiente Testnet.
 
 ## Como o motor funciona
 
@@ -70,12 +87,14 @@ O motor de negociação roda junto com a aplicação e fica sincronizado com a t
 - **Ativar** uma estratégia: o motor começa a operar imediatamente (busca o histórico, aquece os indicadores e avalia o último candle fechado).
 - **Desativar** uma estratégia: o motor para de abrir novas entradas naquele instante. Se existir uma posição aberta, ela continua protegida por stop/trailing até fechar (se a estratégia tiver sido excluída do código, o stop fixo continua valendo, mas sem trailing).
 - **Excluir** uma estratégia é definitivo: ela não é recriada no próximo start. Posições abertas dela continuam com o stop gravado.
+- **Produto** (em *Configurações*): **Spot** opera apenas comprado; **USD-M Futures** permite comprado e vendido. A troca fica bloqueada com o robô ativo ou posição aberta.
 - **Modo de execução** (em *Configurações*):
   - **Simulado**: opera só na carteira local do app, sem enviar ordens.
   - **Demo/Testnet**: envia ordens `MARKET` para o ambiente selecionado. Os preenchimentos viram posições/trades no app e o saldo usado no dimensionamento vem da conta ativa. São saldos de teste, não dinheiro real.
 - **Bot mestre** (em *Configurações*): mesmo com estratégias ativas, o motor não abre novas entradas enquanto o robô estiver desligado. Posições já abertas continuam protegidas por stop/trailing.
 - Cada entrada é limitada a **15% do patrimônio** (`max_position_pct`, configurável por estratégia), além do risco por operação (`risk_per_trade_pct`).
-- Toda entrada exige **stop loss**. O motor verifica o stop a cada 10 segundos e também no `low/high` de cada candle fechado.
+- Toda entrada exige **stop loss**. O motor verifica o stop a cada 10 segundos e também no `low/high` de cada candle fechado. No Futures Demo, o stop também existe como ordem `STOP_MARKET` na corretora.
+- A estratégia **Tendência 5m/15m** (`trend_trail`) usa o candle de **15 min como filtro de direção** e o de **5 min como gatilho**: com o 15 min em alta, só abre compra; em baixa, só abre venda. O trailing roda no 5 min. Depois de um stop, uma reversão só é aceita se o candle de 5 min confirmar a direção oposta dentro da janela configurada.
 - Em **Configurações** existem dois reinícios: **Reiniciar motor** (relê o banco, sem recarregar código) e **Reiniciar aplicação** (derruba e sobe o processo; é o que aplica alteração de código).
 
 O motor inicia no primeiro acesso a `http://localhost:8501` e continua rodando enquanto o processo do `start.py` estiver ativo. Enquanto a aplicação estiver fechada, o stop local não é executado.

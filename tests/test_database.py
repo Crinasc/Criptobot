@@ -79,6 +79,33 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(loaded.binance_can_trade)
         self.assertEqual(loaded.binance_last_checked_at, "02/12/2026 14:20:00")
 
+    def test_demo_futures_connected_uses_shared_key(self):
+        settings = Settings(
+            binance_api_key="a" * 25,
+            binance_api_secret="b" * 25,
+            binance_connected=True,
+            futures_connected=True,
+            futures_can_trade=True,
+        )
+        self.database.save_settings(settings)
+
+        loaded = self.database.load_settings()
+        self.assertTrue(loaded.futures_connected)
+        self.assertEqual(loaded.effective_futures_api_key, "a" * 25)
+        self.assertEqual(loaded.effective_futures_api_secret, "b" * 25)
+
+    def test_testnet_futures_connected_requires_own_key(self):
+        with self.assertRaises(ValueError):
+            self.database.save_settings(
+                Settings(
+                    binance_environment="testnet",
+                    binance_api_key="a" * 25,
+                    binance_api_secret="b" * 25,
+                    binance_connected=True,
+                    futures_connected=True,
+                )
+            )
+
     def test_invalid_settings_do_not_change_database(self):
         invalid_cases = (
             Settings(binance_api_key="short", binance_api_secret="short"),
