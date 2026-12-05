@@ -153,6 +153,88 @@ class BinanceFuturesClient:
         except Exception as exc:
             return self._error_result(exc, "consultar saldo")
 
+    def get_trade_history(self, symbol: str, limit: int = 1000) -> dict[str, Any]:
+        """Consulta os fills da conta Futures e agrupa por ordem.
+
+        Segue o mesmo formato normalizado de ``BinanceClient.get_trade_history``
+        (Spot) para que ``history_sync`` trate os dois produtos da mesma forma:
+        cada item tem ``order_id``, ``symbol``, ``side`` (``"buy"``/``"sell"``),
+        ``quantity``, ``price`` (médio ponderado), ``quote_qty``, ``fee_quote``
+        (comissão em USDT, quando convertível), ``time``, ``is_maker`` e
+        ``position_side`` (``"LONG"``/``"SHORT"``/``"BOTH"``/``""``).
+
+        A comissão só entra em ``fee_quote`` quando está em USDT ou no ativo
+        base (convertida pelo preço do fill, como no Spot). Comissão em outro
+        ativo não é convertida — o valor bruto vai em ``commission`` /
+        ``commission_asset`` para o chamador registrar sem inventar conversão.
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        try:
+            fills = self._signed_request(
+                self.client.futures_account_trades, symbol=symbol, limit=limit
+            )
+        except Exception as exc:
+            return self._error_result(exc, "consultar histórico de ordens")
+        if not isinstance(fills, list):
+            return {"success": False, "message": "Resposta inesperada da Binance."}
+
+        base_asset = symbol[:-4] if symbol.upper().endswith("USDT") else symbol
+        quote_asset = "USDT"
+        orders: dict[str, dict[str, Any]] = {}
+        try:
+            for fill in fills:
+                order_id = str(fill.get("orderId") or "")
+                if not order_id:
+                    continue
+                price = float(fill.get("price", 0) or 0)
+                quantity = float(fill.get("qty", 0) or 0)
+                quote_qty = float(fill.get("quoteQty", 0) or 0)
+                commission = float(fill.get("commission", 0) or 0)
+                commission_asset = str(fill.get("commissionAsset", "") or "")
+                timestamp = int(fill.get("time", 0) or 0)
+
+                fee_quote = 0.0
+                if commission_asset == quote_asset:
+                    fee_quote = commission
+                elif commission_asset == base_asset:
+                    fee_quote = commission * price
+
+                order = orders.get(order_id)
+                if order is None:
+                    order = {
+                        "order_id": order_id,
+                        "symbol": symbol.upper(),
+                        "side": str(fill.get("side", "")).lower(),
+                        "quantity": 0.0,
+                        "quote_qty": 0.0,
+                        "fee_quote": 0.0,
+                        "time": 0,
+                        "is_maker": bool(fill.get("maker", False)),
+                        "position_side": str(fill.get("positionSide", "") or "").upper(),
+                        "commission": 0.0,
+                        "commission_asset": commission_asset,
+                    }
+                    orders[order_id] = order
+
+                order["quantity"] += quantity
+                order["quote_qty"] += quote_qty
+                order["fee_quote"] += fee_quote
+                if commission_asset == order["commission_asset"]:
+                    order["commission"] += commission
+                order["time"] = max(order["time"], timestamp)
+        except (TypeError, ValueError) as exc:
+            return self._error_result(exc, "interpretar histórico de ordens")
+
+        result = []
+        for order in orders.values():
+            if order["quantity"] <= 0:
+                continue
+            order["price"] = order["quote_qty"] / order["quantity"]
+            result.append(order)
+        result.sort(key=lambda item: item["time"])
+        return {"success": True, "data": result}
+
     def ensure_account_configuration(
         self, symbol: str, leverage: int = 1
     ) -> dict[str, Any]:
@@ -242,6 +324,7 @@ class BinanceFuturesClient:
         side: str,
         quantity: float,
         reduce_only: bool = False,
+        new_client_order_id: str | None = None,
     ) -> dict[str, Any]:
         if not self.is_configured():
             return {"success": False, "message": "Chaves da API Futures não configuradas."}
@@ -254,11 +337,47 @@ class BinanceFuturesClient:
         }
         if reduce_only:
             params["reduceOnly"] = "true"
+        if new_client_order_id:
+            params["newClientOrderId"] = new_client_order_id
         try:
             order = self._signed_request(self.client.futures_create_order, **params)
             return {"success": True, "order": order}
         except Exception as exc:
             return self._error_result(exc, "enviar ordem a mercado")
+
+    def get_order(
+        self,
+        symbol: str,
+        order_id: int | str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Consulta uma ordem Futures por id ou por clientOrderId.
+
+        Ordem inexistente (-2013) retorna ``{"success": False,
+        "not_found": True}`` em vez de levantar exceção.
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        if order_id is None and not client_order_id:
+            return {"success": False, "message": "Informe order_id ou client_order_id."}
+        try:
+            params: dict[str, Any] = {"symbol": symbol}
+            if order_id is not None:
+                params["orderId"] = order_id
+            if client_order_id:
+                params["origClientOrderId"] = client_order_id
+            order = self._signed_request(self.client.futures_get_order, **params)
+            return {"success": True, "order": order}
+        except BinanceAPIException as exc:
+            if exc.code == -2013 or "Order does not exist" in str(exc.message):
+                return {
+                    "success": False,
+                    "not_found": True,
+                    "message": "Ordem não encontrada na Binance Futures.",
+                }
+            return self._error_result(exc, "consultar ordem")
+        except Exception as exc:
+            return self._error_result(exc, "consultar ordem")
 
     def place_stop_market(
         self,

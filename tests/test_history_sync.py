@@ -80,6 +80,20 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(result["imported"], 0)
         self.assertEqual(self.db.get_all_trades(), [])
 
+    def test_sync_imports_manual_spot_fill_without_local_position(self):
+        # Fill manual: não há posição aberta local no banco — a ordem só
+        # existe na Binance e mesmo assim entra no histórico.
+        self.db.save_settings(_settings_with_accounts())
+        self.assertEqual(self.db.get_all_trades(), [])
+
+        result = sync_binance_history(self.db, client_factory=FakeHistoryClient)
+
+        self.assertTrue(result["success"])
+        trades = self.db.get_all_trades(limit=50)
+        self.assertEqual(len(trades), 4)
+        self.assertTrue(all(trade.position_id == 0 for trade in trades))
+        self.assertTrue(all(trade.strategy_id == "binance" for trade in trades))
+
     def test_sync_imports_orders_from_both_accounts(self):
         self.db.save_settings(_settings_with_accounts())
 

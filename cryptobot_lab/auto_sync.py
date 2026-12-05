@@ -14,6 +14,7 @@ from typing import Any
 
 from cryptobot_lab.binance_client import BinanceClient
 from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.futures_client import BinanceFuturesClient
 from cryptobot_lab.history_sync import sync_binance_history
 
 # Intervalos de atualização automática. Saldo curto para a tela acompanhar a conta.
@@ -23,6 +24,8 @@ ACCOUNT_TTL_SECONDS = 15
 HISTORY_STAMP_KEY = "binance_history_synced_at"
 ACCOUNTS_STAMP_KEY = "binance_accounts_synced_at"
 SNAPSHOTS_KEY = "binance_account_snapshots"
+FUTURES_SNAPSHOTS_KEY = "binance_futures_snapshots"
+FUTURES_ACCOUNTS_STAMP_KEY = "binance_futures_accounts_synced_at"
 MESSAGE_KEY = "binance_sync_message"
 _POLL_SECONDS = 10
 
@@ -121,6 +124,85 @@ def refresh_account_snapshots(
     return snapshots
 
 
+def _count_open_futures_positions(client: Any) -> int | None:
+    """Número de posições Futures abertas, numa única chamada sem símbolo.
+
+    Melhor esforço: devolve ``None`` quando o cliente não expõe o cliente
+    bruto da API ou a consulta falha — nesse caso o snapshot fica sem a
+    chave ``open_positions`` em vez de quebrar a sincronização.
+    """
+    raw = getattr(client, "client", None)
+    if raw is None or not hasattr(raw, "futures_position_information"):
+        return None
+    try:
+        positions = raw.futures_position_information()
+    except Exception:
+        return None
+    if not isinstance(positions, list):
+        return None
+    count = 0
+    for item in positions:
+        try:
+            if float(item.get("positionAmt", 0) or 0) != 0:
+                count += 1
+        except (TypeError, ValueError):
+            continue
+    return count
+
+
+def refresh_futures_snapshots(
+    settings: Settings,
+    state: Any,
+    environments: list[str] | None = None,
+    force: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Atualiza o saldo livre USDT e as posições abertas do Futures.
+
+    Guarda em ``state[FUTURES_SNAPSHOTS_KEY]``, com carimbo próprio
+    (mesmo TTL de 15 s do Spot), sem tocar nos snapshots Spot nem mudar o
+    formato deles. Só roda quando o Futures foi validado
+    (``settings.futures_connected``): sem isso a chave pode nem ter
+    permissão de Futures. Falhas por conta são registradas e não levantam
+    exceção — o sync Spot nunca depende daqui.
+    """
+    if not settings.futures_connected:
+        return state.get(FUTURES_SNAPSHOTS_KEY, {})
+    if not force and not _due(state, FUTURES_ACCOUNTS_STAMP_KEY, ACCOUNT_TTL_SECONDS):
+        return state.get(FUTURES_SNAPSHOTS_KEY, {})
+
+    envs = environments if environments is not None else validated_accounts(settings)
+    snapshots = dict(state.get(FUTURES_SNAPSHOTS_KEY, {}))
+    errors: list[str] = []
+    for environment in envs:
+        try:
+            client = BinanceFuturesClient(
+                replace(settings, binance_environment=environment), timeout=8
+            )
+        except Exception as exc:
+            errors.append(f"futures:{environment}: {exc}")
+            continue
+        if not client.is_configured():
+            continue
+        result = client.get_free_balance("USDT")
+        if not result.get("success"):
+            errors.append(f"futures:{environment}: {result.get('message', 'sem acesso à conta')}")
+            continue
+        data = dict(result["data"])
+        data["environment"] = environment
+        data["fetched_at"] = time.time()
+        open_positions = _count_open_futures_positions(client)
+        if open_positions is not None:
+            data["open_positions"] = open_positions
+        snapshots[environment] = data
+
+    state[FUTURES_ACCOUNTS_STAMP_KEY] = time.time()
+    if snapshots:
+        state[FUTURES_SNAPSHOTS_KEY] = snapshots
+    if errors and not snapshots:
+        state[MESSAGE_KEY] = ("warning", "Não foi possível consultar o saldo Futures: " + "; ".join(errors))
+    return snapshots
+
+
 def ensure_auto_sync(
     database: Database,
     settings: Settings,
@@ -129,11 +211,28 @@ def ensure_auto_sync(
     """Executa as sincronizações automáticas devidas e devolve um resumo."""
     accounts = validated_accounts(settings)
     if not accounts:
-        return {"accounts": [], "history": None, "snapshots": {}}
+        return {
+            "accounts": [],
+            "history": None,
+            "snapshots": {},
+            "futures_snapshots": {},
+        }
 
     history = run_history_sync(database, state, environments=accounts)
     snapshots = refresh_account_snapshots(settings, state, environments=accounts)
-    return {"accounts": accounts, "history": history, "snapshots": snapshots}
+    try:
+        futures_snapshots = refresh_futures_snapshots(
+            settings, state, environments=accounts
+        )
+    except Exception:
+        # Falha no Futures não pode quebrar o sync Spot já feito acima.
+        futures_snapshots = state.get(FUTURES_SNAPSHOTS_KEY, {})
+    return {
+        "accounts": accounts,
+        "history": history,
+        "snapshots": snapshots,
+        "futures_snapshots": futures_snapshots,
+    }
 
 
 def _cache_path(database: Database):
@@ -163,6 +262,10 @@ def save_sync_cache(database: Database, state: Any) -> None:
         HISTORY_STAMP_KEY: float(state.get(HISTORY_STAMP_KEY, 0.0) or 0.0),
         ACCOUNTS_STAMP_KEY: float(state.get(ACCOUNTS_STAMP_KEY, 0.0) or 0.0),
         SNAPSHOTS_KEY: state.get(SNAPSHOTS_KEY, {}) or {},
+        FUTURES_ACCOUNTS_STAMP_KEY: float(
+            state.get(FUTURES_ACCOUNTS_STAMP_KEY, 0.0) or 0.0
+        ),
+        FUTURES_SNAPSHOTS_KEY: state.get(FUTURES_SNAPSHOTS_KEY, {}) or {},
     }
     path = _cache_path(database)
     temporary = path.with_suffix(".tmp")
@@ -189,6 +292,7 @@ def _sync_once(database: Database, force: bool = False) -> None:
     if force:
         state[HISTORY_STAMP_KEY] = 0.0
         state[ACCOUNTS_STAMP_KEY] = 0.0
+        state[FUTURES_ACCOUNTS_STAMP_KEY] = 0.0
     if not validated_accounts(settings):
         return
     if not force and not auto_sync_pending(settings, state):

@@ -21,6 +21,7 @@ class FakeDemoClient:
         self.btc = 0.0
         self.buy_count = 0
         self.sell_count = 0
+        self.client_order_ids = []
 
     def is_configured(self) -> bool:
         return True
@@ -46,8 +47,11 @@ class FakeDemoClient:
         }
         return {"success": True, "data": {asset: data[asset] for asset in assets}}
 
-    def place_market_buy(self, symbol: str, quote_amount: float) -> dict:
+    def place_market_buy(
+        self, symbol: str, quote_amount: float, new_client_order_id=None
+    ) -> dict:
         self.buy_count += 1
+        self.client_order_ids.append(new_client_order_id)
         qty = quote_amount / self.price
         fee = qty * 0.001
         net = qty - fee
@@ -57,7 +61,7 @@ class FakeDemoClient:
             "success": True,
             "order": {
                 "orderId": 1000 + self.buy_count,
-                "clientOrderId": f"fake-buy-{self.buy_count}",
+                "clientOrderId": new_client_order_id or f"fake-buy-{self.buy_count}",
                 "status": "FILLED",
                 "executedQty": f"{qty:.8f}",
                 "cummulativeQuoteQty": f"{quote_amount:.8f}",
@@ -66,8 +70,11 @@ class FakeDemoClient:
             },
         }
 
-    def place_market_sell(self, symbol: str, quantity: float) -> dict:
+    def place_market_sell(
+        self, symbol: str, quantity: float, new_client_order_id=None
+    ) -> dict:
         self.sell_count += 1
+        self.client_order_ids.append(new_client_order_id)
         proceeds = quantity * self.price
         fee = proceeds * 0.001
         self.btc -= quantity
@@ -76,7 +83,7 @@ class FakeDemoClient:
             "success": True,
             "order": {
                 "orderId": 2000 + self.sell_count,
-                "clientOrderId": f"fake-sell-{self.sell_count}",
+                "clientOrderId": new_client_order_id or f"fake-sell-{self.sell_count}",
                 "status": "FILLED",
                 "executedQty": f"{quantity:.8f}",
                 "cummulativeQuoteQty": f"{proceeds:.8f}",
