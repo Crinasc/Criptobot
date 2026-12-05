@@ -16,7 +16,10 @@ from cryptobot_lab.theme import (
 def history(database: Database) -> None:
     """Histórico de operações."""
     page_title("Histórico")
-    st.caption("Acompanhe as operações simuladas, custos e resultados.")
+    st.caption(
+        "Acompanhe operações do motor em modo simulado ou Binance Demo, "
+        "incluindo os custos registrados."
+    )
 
     with st.container(border=True):
         filter_col, limit_col, refresh_col = st.columns([1.8, 1, 0.8], vertical_alignment="bottom")
@@ -57,13 +60,13 @@ def history(database: Database) -> None:
                 },
                 {
                     "icon": "📊",
-                    "title": "Resultado",
-                    "description": "Lucro ou prejuízo por operação, taxas e resultado acumulado.",
+                    "title": "Custos registrados",
+                    "description": "Taxas e custos gravados em cada execução.",
                 },
                 {
                     "icon": "🎯",
-                    "title": "Desempenho",
-                    "description": "Taxa de acerto, número de operações e evolução do patrimônio.",
+                    "title": "Filtro por estratégia",
+                    "description": "Consulte as operações registradas por estratégia.",
                 },
             ]
         )

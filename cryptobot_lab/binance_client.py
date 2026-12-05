@@ -48,7 +48,7 @@ class BinanceClient:
         return bool(self.settings.binance_api_key.strip() and self.settings.binance_api_secret.strip())
 
     def sync_time(self, force: bool = False) -> int:
-        """Sincroniza o offset do relógio local com o servidor do Binance Demo."""
+        """Sincroniza o offset do relógio local com o servidor Binance ativo."""
         if self.client is None:
             return 0
 
@@ -91,7 +91,7 @@ class BinanceClient:
         if isinstance(exc, BinanceRequestException):
             return {
                 "success": False,
-                "message": f"Falha de rede ao acessar o Binance Demo: {exc}",
+                "message": f"Falha de rede ao acessar a Binance: {exc}",
             }
         return {
             "success": False,
@@ -105,8 +105,17 @@ class BinanceClient:
 
         try:
             self.client.ping()
-            self._signed_request(self.client.get_account)
-            return {"success": True, "message": "Conectado ao Binance Demo com sucesso."}
+            account = self._signed_request(self.client.get_account)
+            can_trade = bool(account.get("canTrade", False))
+            return {
+                "success": True,
+                "can_trade": can_trade,
+                "message": (
+                    "Conectado e com permissão de negociação."
+                    if can_trade
+                    else "Conectado para leitura; a chave não tem permissão de negociação."
+                ),
+            }
         except Exception as exc:
             return self._error_result(exc, "conectar")
 
@@ -501,7 +510,14 @@ class BinanceClient:
 
             filters = {item["filterType"]: item for item in info.get("filters", [])}
             lot = filters.get("LOT_SIZE", {})
+            market_lot = filters.get("MARKET_LOT_SIZE") or lot
             notional = filters.get("NOTIONAL", filters.get("MIN_NOTIONAL", {}))
+            step_size = float(lot.get("stepSize", "0.00000001") or 0)
+            market_step_size = float(
+                market_lot.get("stepSize", "0.00000001") or 0
+            )
+            if market_step_size <= 0:
+                market_step_size = step_size
             return {
                 "success": True,
                 "data": {
@@ -509,8 +525,11 @@ class BinanceClient:
                     "status": info.get("status", ""),
                     "base_asset": info.get("baseAsset", ""),
                     "quote_asset": info.get("quoteAsset", ""),
-                    "step_size": float(lot.get("stepSize", "0.00000001") or 0),
+                    "step_size": step_size,
                     "min_qty": float(lot.get("minQty", "0") or 0),
+                    "market_step_size": market_step_size,
+                    "market_min_qty": float(market_lot.get("minQty", "0") or 0),
+                    "market_max_qty": float(market_lot.get("maxQty", "0") or 0),
                     "min_notional": float(notional.get("minNotional", "0") or 0),
                 },
             }

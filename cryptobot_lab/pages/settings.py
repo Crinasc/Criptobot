@@ -67,10 +67,23 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
     """Configurações de API."""
     page_title("Configurações")
     theme_options_block(theme=theme, page="configuracoes")
+    open_positions = [
+        position
+        for position in database.get_all_positions()
+        if position.status == "open"
+    ]
+    has_open_positions = bool(open_positions)
+    execution_context_locked = has_open_positions or settings_obj.bot_enabled
     st.caption(
         "Gerenciamento de API — Binance Demo (demo.binance.com) e Testnet "
         "(testnet.binance.vision), sem dinheiro real."
     )
+    if execution_context_locked:
+        st.warning(
+            "Ambiente, modo de execução e chaves ficam bloqueados enquanto o robô "
+            "estiver ativo ou houver posições abertas. Desative o robô e feche as "
+            "posições antes de trocar a conta de execução."
+        )
 
     flash = st.session_state.pop("settings_flash", None)
     if flash:
@@ -79,10 +92,12 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
 
     if settings_obj.binance_environment == "demo":
         connected = bool(settings_obj.binance_connected and settings_obj.binance_api_key)
+        can_trade = settings_obj.binance_can_trade
         environment_label = "Binance Demo"
         last_checked = settings_obj.binance_last_checked_at
     else:
         connected = bool(settings_obj.binance_testnet_connected and settings_obj.binance_testnet_api_key)
+        can_trade = settings_obj.binance_testnet_can_trade
         environment_label = "Binance Testnet"
         last_checked = settings_obj.binance_testnet_last_checked_at
 
@@ -90,12 +105,17 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
     with status_col:
         if connected:
             st.success(f"Conectado ao {environment_label}")
+            if not can_trade:
+                st.warning(
+                    "A conexão permite leitura, mas a chave não tem permissão de "
+                    "negociação. As entradas do robô serão rejeitadas pela Binance."
+                )
         else:
             st.warning(f"Desconectado do {environment_label}")
     with detail_col:
         st.caption(
-            "As credenciais ficam salvas apenas no SQLite desta máquina e não são "
-            "enviadas para servidores externos."
+            "As credenciais ficam no SQLite local e são usadas para chamadas à Binance. "
+            "O banco não é criptografado pelo app; proteja o acesso ao arquivo e não o envie ao GitHub."
         )
         if last_checked:
             st.caption(f"Última verificação: {last_checked}")
@@ -110,22 +130,32 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
         format_func=lambda environment: environment_options[environment],
         horizontal=True,
         index=0 if settings_obj.binance_environment == "demo" else 1,
+        disabled=execution_context_locked,
     )
 
     if selected_environment != settings_obj.binance_environment:
-        database.save_settings(
-            replace(settings_obj, binance_environment=selected_environment)
-        )
-        st.rerun()
+        try:
+            database.save_settings(
+                replace(settings_obj, binance_environment=selected_environment)
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.rerun()
 
     st.divider()
     section_header(
         "Modo de execução",
-        "Defina se o motor apenas simula localmente ou envia ordens reais na Demo",
+        "Defina se o motor simula localmente ou envia ordens para o ambiente de teste ativo",
+    )
+    execution_environment = (
+        "Binance Demo"
+        if settings_obj.binance_environment == "demo"
+        else "Binance Testnet"
     )
     mode_options = {
         "simulated": "Simulado (carteira local)",
-        "demo": "Binance Demo (ordens reais)",
+        "demo": f"{execution_environment} (ordens de teste)",
     }
     selected_mode = st.radio(
         "Modo",
@@ -134,30 +164,37 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
         horizontal=True,
         index=0 if settings_obj.execution_mode == "simulated" else 1,
         key="execution_mode_radio",
+        disabled=execution_context_locked,
     )
     if selected_mode != settings_obj.execution_mode:
-        database.set_execution_mode(selected_mode)
-        st.session_state.pop("dashboard_data", None)
-        label = mode_options[selected_mode]
-        st.session_state["settings_flash"] = (
-            "warning",
-            f"Modo de execução alterado para: {label}.",
-        )
-        st.rerun()
+        try:
+            database.set_execution_mode(selected_mode)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.pop("dashboard_data", None)
+            label = mode_options[selected_mode]
+            st.session_state["settings_flash"] = (
+                "warning",
+                f"Modo de execução alterado para: {label}.",
+            )
+            st.rerun()
 
     if selected_mode == "demo":
         if not connected:
             st.error(
-                "Conecte as chaves da Binance Demo antes de ativar as ordens reais."
+                f"Conecte as chaves da {execution_environment} antes de ativar ordens."
             )
         st.warning(
-            "No modo Demo o robô envia ordens MARKET reais para a sua conta Demo "
-            "(saldo de teste, sem dinheiro real). As operações passam a aparecer no site da Binance Demo."
+            f"No modo {execution_environment} o robô envia ordens MARKET para a "
+            "conta de teste ativa (saldo de teste, sem dinheiro real)."
         )
     else:
         st.info(
             "No modo simulado as operações ficam apenas na carteira local do app e "
-            "não são enviadas para a Binance Demo."
+            "não são enviadas para a Binance. Se houver conta conectada, taxas e spread "
+            "são estimados com dados atuais; sem conexão, ou se a consulta falhar, o "
+            "resultado pode não incluir esses custos."
         )
 
     if selected_environment == "demo":
@@ -179,15 +216,22 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                 value=current_key,
                 type="password",
                 placeholder="Cole sua API Key aqui",
+                disabled=execution_context_locked,
             )
             api_secret = st.text_input(
                 "API Secret",
                 value=current_secret,
                 type="password",
                 placeholder="Cole sua API Secret aqui",
+                disabled=execution_context_locked,
             )
 
-            submitted = st.form_submit_button("Salvar e testar", type="primary", use_container_width=True)
+            submitted = st.form_submit_button(
+                "Salvar e testar",
+                type="primary",
+                use_container_width=True,
+                disabled=execution_context_locked,
+            )
 
     with help_col:
         _help_card(selected_environment)
@@ -236,6 +280,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                         binance_api_key=clean_key,
                         binance_api_secret=clean_secret,
                         binance_connected=True,
+                        binance_can_trade=result.get("can_trade", False),
                         binance_last_checked_at=checked_at,
                         binance_environment="demo",
                     )
@@ -245,6 +290,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                         binance_testnet_api_key=clean_key,
                         binance_testnet_api_secret=clean_secret,
                         binance_testnet_connected=True,
+                        binance_testnet_can_trade=result.get("can_trade", False),
                         binance_testnet_last_checked_at=checked_at,
                         binance_environment="testnet",
                     )
@@ -252,7 +298,16 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                 database.save_settings(final_settings)
                 st.session_state.pop("dashboard_data", None)
                 logger.info(f"Chaves do {environment_label} salvas e testadas com sucesso")
-                st.session_state["settings_flash"] = ("success", "Conexão estabelecida com sucesso!")
+                if result.get("can_trade"):
+                    st.session_state["settings_flash"] = (
+                        "success",
+                        "Conexão estabelecida com sucesso e com permissão de negociação.",
+                    )
+                else:
+                    st.session_state["settings_flash"] = (
+                        "warning",
+                        "Conexão de leitura estabelecida, mas a chave não pode negociar.",
+                    )
                 st.rerun()
 
             st.error(f"Não foi possível conectar: {result.get('message', 'Erro desconhecido')}")
@@ -273,6 +328,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                     binance_api_key="",
                     binance_api_secret="",
                     binance_connected=False,
+                    binance_can_trade=False,
                     binance_last_checked_at="",
                     binance_environment="demo",
                 )
@@ -282,6 +338,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
                     binance_testnet_api_key="",
                     binance_testnet_api_secret="",
                     binance_testnet_connected=False,
+                    binance_testnet_can_trade=False,
                     binance_testnet_last_checked_at="",
                     binance_environment="testnet",
                 )
@@ -316,11 +373,6 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
         "Alterações feitas no código Python só valem com o reinício da aplicação abaixo."
     )
 
-    open_positions = [
-        position
-        for position in database.get_all_positions()
-        if position.status == "open"
-    ]
     if open_positions:
         st.info(
             f"{len(open_positions)} posição(ões) aberta(s). O stop continua gravado no banco "

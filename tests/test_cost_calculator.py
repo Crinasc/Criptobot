@@ -101,17 +101,11 @@ class CostCalculatorTests(unittest.TestCase):
         self.assertAlmostEqual(result.sell_fee, 3.825)
         # Spread: entry (ask-mid)*0.1 + exit (mid-bid)*0.1 = (50010-50005)*0.1 + (50005-50000)*0.1 = 0.5 + 0.5 = 1.0
         self.assertAlmostEqual(result.spread_cost, 1.0)
-        # Slippage: 
-        # Entry buy at ask: asks[(50010,1), (50020,2)] para 0.1 qty -> avg = 50010
-        #   slippage_entry = (50010 - 50000) * 0.1 = 1.0
-        # Exit sell at bid: bids[(50000,1), (49990,2), (49980,3)] para 0.1 qty -> avg = 50000
-        #   slippage_exit = (51000 - 50000) * 0.1 = 100.0 (exit_price - avg_bid)
-        # Total slippage = 101.0
-        self.assertAlmostEqual(result.slippage_cost, 101.0)
-        # Total costs = 7.575 + 1.0 + 101.0 = 109.575
-        self.assertAlmostEqual(result.total_costs, 109.575)
-        # Net = 100 - 109.575 = -9.575
-        self.assertAlmostEqual(result.net_profit, -9.575)
+        # A ordem cabe no primeiro nível dos dois lados; não há slippage além
+        # do spread já contabilizado.
+        self.assertAlmostEqual(result.slippage_cost, 0.0)
+        self.assertAlmostEqual(result.total_costs, 8.575)
+        self.assertAlmostEqual(result.net_profit, 91.425)
 
     def test_round_trip_short_sell_then_buy(self):
         """Short: vende a 50000, compra a 49000, qty 0.1 BTC."""
@@ -129,12 +123,8 @@ class CostCalculatorTests(unittest.TestCase):
         self.assertAlmostEqual(result.buy_fee, 3.675)
         # Spread: entry (mid-bid)*0.1 + exit (ask-mid)*0.1 = 0.5 + 0.5 = 1.0
         self.assertAlmostEqual(result.spread_cost, 1.0)
-        # Slippage: bids para entry (avg 50000), asks para exit (avg 50010)
-        # slippage = (50000-50000)*0.1 + (50010-49000)*0.1 = 0 + 101 = 101? Wait...
-        # Short entry: sell at bid, avg bid = 50000, ref = 50000 -> 0
-        # Short exit: buy at ask, avg ask = 50010, ref = 49000 -> (50010-49000)*0.1 = 101
-        # Actually the logic uses exit_price as reference for exit slippage
-        self.assertAlmostEqual(result.slippage_cost, 101.0)
+        # O volume cabe no melhor nível; a variação do preço-alvo não é slippage.
+        self.assertAlmostEqual(result.slippage_cost, 0.0)
 
     def test_single_leg_buy(self):
         """Calcula custo de uma única compra."""
@@ -146,8 +136,7 @@ class CostCalculatorTests(unittest.TestCase):
         )
         self.assertAlmostEqual(result["fee"], 3.75)
         self.assertAlmostEqual(result["spread_cost"], 0.5)
-        # slippage: asks avg for 0.1 = 50010, ref = 50000 -> (50010-50000)*0.1 = 1.0
-        self.assertAlmostEqual(result["slippage_cost"], 1.0)
+        self.assertAlmostEqual(result["slippage_cost"], 0.0)
 
     def test_single_leg_sell(self):
         """Calcula custo de uma única venda."""
@@ -159,8 +148,18 @@ class CostCalculatorTests(unittest.TestCase):
         )
         self.assertAlmostEqual(result["fee"], 3.75)
         self.assertAlmostEqual(result["spread_cost"], 0.5)
-        # slippage: bids avg for 0.1 = 50000, ref = 50000 -> 0
         self.assertAlmostEqual(result["slippage_cost"], 0.0)
+
+    def test_slippage_only_counts_depth_beyond_best_quote(self):
+        result = self.calculator.calculate_round_trip(
+            entry_price=50000.0,
+            exit_price=51000.0,
+            quantity=2.0,
+            side="buy",
+            is_maker=False,
+        )
+        # Compra média 50015 vs ask 50010; venda média 49995 vs bid 50000.
+        self.assertAlmostEqual(result.slippage_cost, 20.0)
 
     def test_no_depth_no_slippage(self):
         """Sem depth, slippage deve ser zero."""

@@ -61,6 +61,19 @@ class AccountAnalyticsTests(unittest.TestCase):
         # Custo = 101, venda líquida = 108 -> +7.
         self.assertAlmostEqual(result["realized_total"], 7.0)
 
+    def test_fifo_same_second_uses_exchange_order_sequence(self):
+        same_time = "2026-12-03T10:00:00+00:00"
+        # A consulta pode devolver a execução mais nova primeiro. Como o horário
+        # importado tem precisão de segundos, o ID da ordem desempata a sequência.
+        trades = [
+            _trade("sell", 1.0, 110.0, executed_at=same_time, order_id="2"),
+            _trade("buy", 1.0, 100.0, executed_at=same_time, order_id="1"),
+        ]
+
+        result = summarize(trades)
+
+        self.assertAlmostEqual(result["realized_total"], 10.0)
+
     def test_filters_by_environment(self):
         trades = [
             _trade("buy", 1.0, 100.0, environment="demo", order_id="1"),

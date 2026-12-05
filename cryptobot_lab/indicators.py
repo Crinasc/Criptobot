@@ -181,23 +181,33 @@ class ADX(IndicatorBase):
         self.period = period
         self.plus_dm: deque = deque(maxlen=period)
         self.minus_dm: deque = deque(maxlen=period)
+        self.true_ranges: deque = deque(maxlen=period)
         self.plus_di: Optional[float] = None
         self.minus_di: Optional[float] = None
         self.current_adx: Optional[float] = None
         self.dx_values: deque = deque(maxlen=period)
+        self.smoothed_tr: Optional[float] = None
+        self.smoothed_plus_dm: Optional[float] = None
+        self.smoothed_minus_dm: Optional[float] = None
         self.last_high: Optional[float] = None
         self.last_low: Optional[float] = None
+        self.last_close: Optional[float] = None
 
     def update(self, high: float, low: float, close: float) -> Optional[float]:
         """Atualiza ADX com high, low, close do candle."""
-        if self.last_high is None or self.last_low is None:
-            # Primeira vez - armazena valores para cálculo do DM
+        if (
+            self.last_high is None
+            or self.last_low is None
+            or self.last_close is None
+        ):
             self.last_high = high
             self.last_low = low
+            self.last_close = close
             self.values.append(close)
             return None
 
-        # Calcula +DM e -DM
+        # Cada candle usa exclusivamente o candle anterior para o movimento
+        # direcional e o fechamento anterior para o True Range.
         up_move = high - self.last_high
         down_move = self.last_low - low
 
@@ -209,26 +219,50 @@ class ADX(IndicatorBase):
         elif down_move > up_move and down_move > 0:
             minus_dm_val = down_move
 
+        true_range = max(
+            high - low,
+            abs(high - self.last_close),
+            abs(low - self.last_close),
+        )
         self.plus_dm.append(plus_dm_val)
         self.minus_dm.append(minus_dm_val)
+        self.true_ranges.append(true_range)
         self.values.append(close)
 
-        if len(self.plus_dm) < self.period:
-            return None
+        # Atualize o estado da vela anterior antes de qualquer retorno por
+        # aquecimento; mantê-lo congelado distorce todos os DM seguintes.
+        self.last_high = high
+        self.last_low = low
+        self.last_close = close
 
-        # Calcula True Range
-        tr = max(
-            high - low,
-            abs(high - self.last_high),
-            abs(low - self.last_low)
+        if self.smoothed_tr is None:
+            if len(self.true_ranges) < self.period:
+                return None
+            self.smoothed_tr = sum(self.true_ranges)
+            self.smoothed_plus_dm = sum(self.plus_dm)
+            self.smoothed_minus_dm = sum(self.minus_dm)
+        else:
+            self.smoothed_tr = (
+                self.smoothed_tr - self.smoothed_tr / self.period + true_range
+            )
+            self.smoothed_plus_dm = (
+                self.smoothed_plus_dm
+                - self.smoothed_plus_dm / self.period
+                + plus_dm_val
+            )
+            self.smoothed_minus_dm = (
+                self.smoothed_minus_dm
+                - self.smoothed_minus_dm / self.period
+                + minus_dm_val
+            )
+
+        tr = self.smoothed_tr
+        self.plus_di = (
+            self.smoothed_plus_dm / tr * 100.0 if tr > 0 else 0.0
         )
-
-        # Calcula DI suavizado (Wilder's smoothing)
-        smoothed_plus_dm = sum(self.plus_dm) / self.period
-        smoothed_minus_dm = sum(self.minus_dm) / self.period
-
-        self.plus_di = (smoothed_plus_dm / tr) * 100 if tr > 0 else 0.0
-        self.minus_di = (smoothed_minus_dm / tr) * 100 if tr > 0 else 0.0
+        self.minus_di = (
+            self.smoothed_minus_dm / tr * 100.0 if tr > 0 else 0.0
+        )
 
         # Calcula DX
         di_diff = abs(self.plus_di - self.minus_di)
@@ -246,8 +280,6 @@ class ADX(IndicatorBase):
         else:
             self.current_adx = (self.current_adx * (self.period - 1) + dx) / self.period
 
-        self.last_high = high
-        self.last_low = low
         return self.current_adx
 
     def _calculate(self) -> float:

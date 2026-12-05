@@ -1,6 +1,6 @@
 # CryptoBot Lab
 
-Aplicação local em Python + Streamlit com visual inspirado na Binance para configurar, validar e acompanhar sua conta no **Binance Spot Demo** (`demo.binance.com`, sem dinheiro real).
+Aplicação local em Python + Streamlit com visual inspirado na Binance para configurar, validar e acompanhar contas **Spot Demo/Testnet** (ambientes de teste, sem dinheiro real).
 
 ## Estrutura do projeto
 
@@ -72,7 +72,7 @@ O motor de negociação roda junto com a aplicação e fica sincronizado com a t
 - **Excluir** uma estratégia é definitivo: ela não é recriada no próximo start. Posições abertas dela continuam com o stop gravado.
 - **Modo de execução** (em *Configurações*):
   - **Simulado**: opera só na carteira local do app, sem enviar ordens.
-  - **Binance Demo**: envia ordens `MARKET` reais para a conta Demo. Os preenchimentos viram posições/trades no app e o saldo usado no dimensionamento é o saldo livre da conta Demo. As operações aparecem em `demo.binance.com` em **Ordens → Histórico de Ordens**.
+  - **Demo/Testnet**: envia ordens `MARKET` para o ambiente selecionado. Os preenchimentos viram posições/trades no app e o saldo usado no dimensionamento vem da conta ativa. São saldos de teste, não dinheiro real.
 - **Bot mestre** (em *Configurações*): mesmo com estratégias ativas, o motor não abre novas entradas enquanto o robô estiver desligado. Posições já abertas continuam protegidas por stop/trailing.
 - Cada entrada é limitada a **15% do patrimônio** (`max_position_pct`, configurável por estratégia), além do risco por operação (`risk_per_trade_pct`).
 - Toda entrada exige **stop loss**. O motor verifica o stop a cada 10 segundos e também no `low/high` de cada candle fechado.
@@ -84,7 +84,7 @@ O motor inicia no primeiro acesso a `http://localhost:8501` e continua rodando e
 
 A página **Transações** mostra:
 
-- as operações executadas pelo próprio motor (modo simulado ou Demo);
+- as operações executadas pelo próprio motor (modo simulado ou Demo/Testnet);
 - as ordens **já executadas na sua conta Binance**, incluindo as feitas manualmente ou fora do app.
 
 ## Sincronização automática (histórico e saldo)
@@ -93,6 +93,7 @@ Tudo vem da conta, sem passos manuais:
 
 - A atualização roda **em segundo plano**, sem aviso e sem travar a tela. Atualizar o navegador ou trocar de página só lê o último saldo já salvo.
 - O **saldo** é atualizado a cada 15 segundos e o **histórico** a cada 2 minutos.
+- A importação de histórico é uma amostra operacional: consulta até 10 pares candidatos e até 1.000 fills recentes por par; não é um extrato integral de toda a conta.
 - A Visão geral e as Transações se atualizam sozinhas a cada 15 segundos.
 - O botão **Sincronizar** apenas pede uma atualização em segundo plano; não bloqueia a página.
 - A chave de deduplicação é o `orderId` da Binance (prefixado com `demo:`/`testnet:`), então cada ordem é gravada uma única vez.

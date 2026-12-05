@@ -38,7 +38,8 @@ def transactions(database: Database) -> None:
     """Página de histórico completo de transações."""
     page_title("Transações")
     st.caption(
-        "Operações do motor (Demo ou simulado) e ordens importadas da sua conta Binance."
+        "Operações do motor (Demo ou simulado) e execuções importadas da Binance. "
+        "A importação cobre até 10 pares candidatos e os 1.000 fills mais recentes por par."
     )
 
     @st.fragment(run_every=15)

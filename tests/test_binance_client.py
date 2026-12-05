@@ -32,6 +32,7 @@ class BinanceClientTests(unittest.TestCase):
         result = client.test_connection()
 
         self.assertTrue(result["success"])
+        self.assertTrue(result["can_trade"])
         factory.assert_called_once_with(
             "k" * 25,
             "s" * 25,
@@ -41,6 +42,21 @@ class BinanceClientTests(unittest.TestCase):
         )
         mock_sdk.ping.assert_called_once()
         mock_sdk.get_account.assert_called_once()
+
+    def test_read_only_credentials_are_reported_as_connected_without_trade_permission(self):
+        factory = MagicMock()
+        mock_sdk = factory.return_value
+        mock_sdk.timestamp_offset = 0
+        mock_sdk.get_server_time.return_value = {"serverTime": 1_700_000_000_000}
+        mock_sdk.get_account.return_value = {"canTrade": False}
+
+        result = BinanceClient(
+            Settings("k" * 25, "s" * 25), client_factory=factory
+        ).test_connection()
+
+        self.assertTrue(result["success"])
+        self.assertFalse(result["can_trade"])
+        self.assertIn("leitura", result["message"])
 
     def test_retries_once_on_timestamp_error_1021(self):
         factory = MagicMock()
@@ -180,6 +196,40 @@ class BinanceClientTests(unittest.TestCase):
     def test_get_trade_history_reports_unconfigured_client(self):
         result = BinanceClient(Settings()).get_trade_history("BTCUSDT")
         self.assertFalse(result["success"])
+
+    def test_symbol_filters_include_market_lot_rules(self):
+        factory = MagicMock()
+        mock_sdk = factory.return_value
+        mock_sdk.get_symbol_info.return_value = {
+            "symbol": "BTCUSDT",
+            "status": "TRADING",
+            "baseAsset": "BTC",
+            "quoteAsset": "USDT",
+            "filters": [
+                {
+                    "filterType": "LOT_SIZE",
+                    "minQty": "0.00001",
+                    "maxQty": "9000",
+                    "stepSize": "0.00001",
+                },
+                {
+                    "filterType": "MARKET_LOT_SIZE",
+                    "minQty": "0.0001",
+                    "maxQty": "1000",
+                    "stepSize": "0.0001",
+                },
+                {"filterType": "NOTIONAL", "minNotional": "5"},
+            ],
+        }
+
+        result = BinanceClient(
+            Settings("k" * 25, "s" * 25), client_factory=factory
+        ).get_symbol_filters("BTCUSDT")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["step_size"], 0.00001)
+        self.assertEqual(result["data"]["market_step_size"], 0.0001)
+        self.assertEqual(result["data"]["market_min_qty"], 0.0001)
 
     def test_get_asset_balances_only_returns_positive_assets(self):
         factory = MagicMock()

@@ -20,19 +20,37 @@ class Settings:
     binance_testnet_api_secret: str = ""
     binance_testnet_connected: bool = False
     binance_testnet_last_checked_at: str = ""
-    # "simulated": opera só na carteira local. "demo": envia ordens reais
-    # (MARKET) para a conta Binance Demo configurada.
+    # "simulated": opera só na carteira local. "demo": envia ordens MARKET
+    # para o ambiente de teste ativo (Binance Demo ou Testnet).
     execution_mode: str = "simulated"
     # Bot mestre ligado/desligado
     bot_enabled: bool = False
+    binance_can_trade: bool = False
+    binance_testnet_can_trade: bool = False
+    execution_product: str = "spot"
+    futures_api_key: str = ""
+    futures_api_secret: str = ""
+    futures_connected: bool = False
+    futures_can_trade: bool = False
+    futures_last_checked_at: str = ""
 
     def validate(self) -> None:
         if not isinstance(self.binance_api_key, str) or not isinstance(self.binance_api_secret, str):
             raise ValueError("As chaves da Binance devem ser texto válido.")
         if not isinstance(self.binance_connected, bool):
             raise ValueError("Status de conexão inválido.")
+        if not isinstance(self.binance_can_trade, bool):
+            raise ValueError("Permissão de negociação Binance inválida.")
+        if not isinstance(self.binance_testnet_can_trade, bool):
+            raise ValueError("Permissão de negociação Testnet inválida.")
+        if not isinstance(self.futures_connected, bool):
+            raise ValueError("Status de conexão Futures inválido.")
+        if not isinstance(self.futures_can_trade, bool):
+            raise ValueError("Permissão de negociação Futures inválida.")
         if self.binance_environment not in ("demo", "testnet"):
             raise ValueError("Ambiente da Binance inválido.")
+        if self.execution_product not in ("spot", "usdm_futures"):
+            raise ValueError("Produto de execução inválido.")
         api_key = self.binance_api_key.strip()
         api_secret = self.binance_api_secret.strip()
         if bool(api_key) != bool(api_secret):
@@ -43,6 +61,8 @@ class Settings:
             raise ValueError("API Secret deve ter pelo menos 20 caracteres.")
         if not api_key and self.binance_connected:
             raise ValueError("Não é possível marcar como conectado sem chaves configuradas.")
+        if self.binance_can_trade and not self.binance_connected:
+            raise ValueError("A permissão de negociação exige uma conexão validada.")
         
         testnet_key = self.binance_testnet_api_key.strip()
         testnet_secret = self.binance_testnet_api_secret.strip()
@@ -54,6 +74,20 @@ class Settings:
             raise ValueError("Testnet API Secret deve ter pelo menos 20 caracteres.")
         if not testnet_key and self.binance_testnet_connected:
             raise ValueError("Não é possível marcar Testnet como conectado sem chaves configuradas.")
+        if self.binance_testnet_can_trade and not self.binance_testnet_connected:
+            raise ValueError("A permissão de negociação Testnet exige uma conexão validada.")
+        futures_key = self.futures_api_key.strip()
+        futures_secret = self.futures_api_secret.strip()
+        if bool(futures_key) != bool(futures_secret):
+            raise ValueError("Preencha as duas chaves Futures ou deixe ambas vazias.")
+        if futures_key and len(futures_key) < 20:
+            raise ValueError("Futures API Key deve ter pelo menos 20 caracteres.")
+        if futures_secret and len(futures_secret) < 20:
+            raise ValueError("Futures API Secret deve ter pelo menos 20 caracteres.")
+        if not futures_key and self.futures_connected:
+            raise ValueError("Não é possível marcar Futures como conectado sem chaves.")
+        if self.futures_can_trade and not self.futures_connected:
+            raise ValueError("Permissão de negociação Futures exige conexão validada.")
         if self.execution_mode not in ("simulated", "demo"):
             raise ValueError("Modo de execução inválido.")
 
@@ -182,14 +216,22 @@ class Database:
                     binance_api_key TEXT NOT NULL DEFAULT '',
                     binance_api_secret TEXT NOT NULL DEFAULT '',
                     binance_connected INTEGER NOT NULL DEFAULT 0,
+                    binance_can_trade INTEGER NOT NULL DEFAULT 0,
                     binance_last_checked_at TEXT NOT NULL DEFAULT '',
                     binance_environment TEXT NOT NULL DEFAULT 'demo',
                     binance_testnet_api_key TEXT NOT NULL DEFAULT '',
                     binance_testnet_api_secret TEXT NOT NULL DEFAULT '',
                     binance_testnet_connected INTEGER NOT NULL DEFAULT 0,
+                    binance_testnet_can_trade INTEGER NOT NULL DEFAULT 0,
                     binance_testnet_last_checked_at TEXT NOT NULL DEFAULT '',
                     execution_mode TEXT NOT NULL DEFAULT 'simulated',
-                    bot_enabled INTEGER NOT NULL DEFAULT 0
+                    bot_enabled INTEGER NOT NULL DEFAULT 0,
+                    execution_product TEXT NOT NULL DEFAULT 'spot',
+                    futures_api_key TEXT NOT NULL DEFAULT '',
+                    futures_api_secret TEXT NOT NULL DEFAULT '',
+                    futures_connected INTEGER NOT NULL DEFAULT 0,
+                    futures_can_trade INTEGER NOT NULL DEFAULT 0,
+                    futures_last_checked_at TEXT NOT NULL DEFAULT ''
                 )
             """)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(settings)").fetchall()}
@@ -198,15 +240,23 @@ class Database:
                 "binance_api_key": "TEXT NOT NULL DEFAULT ''",
                 "binance_api_secret": "TEXT NOT NULL DEFAULT ''",
                 "binance_connected": "INTEGER NOT NULL DEFAULT 0",
+                "binance_can_trade": "INTEGER NOT NULL DEFAULT 0",
                 "binance_last_checked_at": "TEXT NOT NULL DEFAULT ''",
                 "binance_environment": "TEXT NOT NULL DEFAULT 'demo'",
                 "binance_testnet_api_key": "TEXT NOT NULL DEFAULT ''",
                 "binance_testnet_api_secret": "TEXT NOT NULL DEFAULT ''",
                 "binance_testnet_connected": "INTEGER NOT NULL DEFAULT 0",
+                "binance_testnet_can_trade": "INTEGER NOT NULL DEFAULT 0",
                 "binance_testnet_last_checked_at": "TEXT NOT NULL DEFAULT ''",
                 "execution_mode": "TEXT NOT NULL DEFAULT 'simulated'",
                 "bot_enabled": "INTEGER NOT NULL DEFAULT 0",
                 "strategies_seeded": "INTEGER NOT NULL DEFAULT 0",
+                "execution_product": "TEXT NOT NULL DEFAULT 'spot'",
+                "futures_api_key": "TEXT NOT NULL DEFAULT ''",
+                "futures_api_secret": "TEXT NOT NULL DEFAULT ''",
+                "futures_connected": "INTEGER NOT NULL DEFAULT 0",
+                "futures_can_trade": "INTEGER NOT NULL DEFAULT 0",
+                "futures_last_checked_at": "TEXT NOT NULL DEFAULT ''",
             }
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
@@ -410,14 +460,22 @@ class Database:
             binance_api_key=row["binance_api_key"] if "binance_api_key" in keys else "",
             binance_api_secret=row["binance_api_secret"] if "binance_api_secret" in keys else "",
             binance_connected=bool(row["binance_connected"]) if "binance_connected" in keys else False,
+            binance_can_trade=bool(row["binance_can_trade"]) if "binance_can_trade" in keys else False,
             binance_last_checked_at=row["binance_last_checked_at"] if "binance_last_checked_at" in keys else "",
             binance_environment=row["binance_environment"] if "binance_environment" in keys else "demo",
             binance_testnet_api_key=row["binance_testnet_api_key"] if "binance_testnet_api_key" in keys else "",
             binance_testnet_api_secret=row["binance_testnet_api_secret"] if "binance_testnet_api_secret" in keys else "",
             binance_testnet_connected=bool(row["binance_testnet_connected"]) if "binance_testnet_connected" in keys else False,
+            binance_testnet_can_trade=bool(row["binance_testnet_can_trade"]) if "binance_testnet_can_trade" in keys else False,
             binance_testnet_last_checked_at=row["binance_testnet_last_checked_at"] if "binance_testnet_last_checked_at" in keys else "",
             execution_mode=row["execution_mode"] if "execution_mode" in keys else "simulated",
             bot_enabled=bool(row["bot_enabled"]) if "bot_enabled" in keys else False,
+            execution_product=row["execution_product"] if "execution_product" in keys else "spot",
+            futures_api_key=row["futures_api_key"] if "futures_api_key" in keys else "",
+            futures_api_secret=row["futures_api_secret"] if "futures_api_secret" in keys else "",
+            futures_connected=bool(row["futures_connected"]) if "futures_connected" in keys else False,
+            futures_can_trade=bool(row["futures_can_trade"]) if "futures_can_trade" in keys else False,
+            futures_last_checked_at=row["futures_last_checked_at"] if "futures_last_checked_at" in keys else "",
         )
         settings.validate()
         return settings
@@ -428,49 +486,174 @@ class Database:
         clean_secret = settings.binance_api_secret.strip()
         clean_testnet_key = settings.binance_testnet_api_key.strip()
         clean_testnet_secret = settings.binance_testnet_api_secret.strip()
+        clean_futures_key = settings.futures_api_key.strip()
+        clean_futures_secret = settings.futures_api_secret.strip()
         with self.connection() as connection:
+            current = connection.execute(
+                """SELECT binance_environment, execution_mode, execution_product,
+                          binance_api_key, binance_api_secret,
+                          binance_testnet_api_key, binance_testnet_api_secret,
+                          futures_api_key, futures_api_secret
+                   FROM settings WHERE id = 1"""
+            ).fetchone()
+            if current is None:
+                raise RuntimeError("As configurações locais não foram inicializadas.")
+
+            requested_context = (
+                settings.binance_environment,
+                settings.execution_mode,
+                settings.execution_product,
+                clean_key,
+                clean_secret,
+                clean_testnet_key,
+                clean_testnet_secret,
+                clean_futures_key,
+                clean_futures_secret,
+            )
+            current_context = tuple(current)
+            if requested_context != current_context:
+                open_position = connection.execute(
+                    "SELECT 1 FROM positions WHERE status = 'open' LIMIT 1"
+                ).fetchone()
+                bot_enabled = connection.execute(
+                    "SELECT bot_enabled FROM settings WHERE id = 1"
+                ).fetchone()
+                if open_position or (bot_enabled and bot_enabled["bot_enabled"]):
+                    raise ValueError(
+                        "Desative o robô e feche as posições antes de trocar ambiente, "
+                        "produto, modo de execução ou chaves."
+                    )
+
             connection.execute(
                 """UPDATE settings
                    SET binance_api_key = ?,
                        binance_api_secret = ?,
                        binance_connected = ?,
+                       binance_can_trade = ?,
                        binance_last_checked_at = ?,
                        binance_environment = ?,
                        binance_testnet_api_key = ?,
                        binance_testnet_api_secret = ?,
                        binance_testnet_connected = ?,
-                        binance_testnet_last_checked_at = ?,
+                       binance_testnet_can_trade = ?,
+                       binance_testnet_last_checked_at = ?,
                         execution_mode = ?,
-                        bot_enabled = ?
+                        bot_enabled = ?,
+                        execution_product = ?,
+                        futures_api_key = ?,
+                        futures_api_secret = ?,
+                        futures_connected = ?,
+                        futures_can_trade = ?,
+                        futures_last_checked_at = ?
                     WHERE id = 1""",
                 (
                     clean_key,
                     clean_secret,
                     1 if settings.binance_connected else 0,
+                    1 if settings.binance_can_trade else 0,
                     settings.binance_last_checked_at.strip(),
                     settings.binance_environment,
                     clean_testnet_key,
                     clean_testnet_secret,
                     1 if settings.binance_testnet_connected else 0,
+                    1 if settings.binance_testnet_can_trade else 0,
                     settings.binance_testnet_last_checked_at.strip(),
                     settings.execution_mode,
                     1 if settings.bot_enabled else 0,
+                    settings.execution_product,
+                    clean_futures_key,
+                    clean_futures_secret,
+                    1 if settings.futures_connected else 0,
+                    1 if settings.futures_can_trade else 0,
+                    settings.futures_last_checked_at.strip(),
                 ),
             )
-            status_text = "conectada" if settings.binance_connected else "desconectada"
-            self._event(connection, "Configurações", f"Chaves da Binance Demo atualizadas ({status_text}).")
+            if settings.execution_product == "usdm_futures":
+                product_name = "Binance Futures Demo"
+                connected = settings.futures_connected
+            elif settings.binance_environment == "demo":
+                product_name = "Binance Demo"
+                connected = settings.binance_connected
+            else:
+                product_name = "Binance Testnet"
+                connected = settings.binance_testnet_connected
+            status_text = "conectada" if connected else "desconectada"
+            self._event(
+                connection,
+                "Configurações",
+                f"Chaves da {product_name} atualizadas ({status_text}).",
+            )
 
     def set_execution_mode(self, mode: str) -> None:
-        """Define como o motor executa as operações: simulado ou Demo real."""
+        """Define execução local simulada ou ordens no ambiente de teste ativo."""
         if mode not in ("simulated", "demo"):
             raise ValueError("Modo de execução inválido.")
         with self.connection() as connection:
+            current = connection.execute(
+                "SELECT execution_mode, binance_environment FROM settings WHERE id = 1"
+            ).fetchone()
+            if current is None:
+                raise RuntimeError("As configurações locais não foram inicializadas.")
+            if current["execution_mode"] != mode:
+                open_position = connection.execute(
+                    "SELECT 1 FROM positions WHERE status = 'open' LIMIT 1"
+                ).fetchone()
+                bot_enabled = connection.execute(
+                    "SELECT bot_enabled FROM settings WHERE id = 1"
+                ).fetchone()
+                if open_position or (bot_enabled and bot_enabled["bot_enabled"]):
+                    raise ValueError(
+                        "Desative o robô e feche as posições antes de trocar o modo de execução."
+                    )
             connection.execute(
                 "UPDATE settings SET execution_mode = ? WHERE id = 1",
                 (mode,),
             )
-            label = "Binance Demo (ordens reais)" if mode == "demo" else "carteira simulada local"
+            environment_label = (
+                "Binance Demo"
+                if current["binance_environment"] == "demo"
+                else "Binance Testnet"
+            )
+            label = (
+                f"{environment_label} (ordens de teste)"
+                if mode == "demo"
+                else "carteira simulada local"
+            )
             self._event(connection, "Configurações", f"Modo de execução alterado para {label}.")
+
+    def set_execution_product(self, product: str) -> None:
+        """Define se as ordens vão para Spot ou USD-M Futures."""
+        if product not in ("spot", "usdm_futures"):
+            raise ValueError("Produto de execução inválido.")
+        with self.connection() as connection:
+            current = connection.execute(
+                "SELECT execution_product FROM settings WHERE id = 1"
+            ).fetchone()
+            if current is None:
+                raise RuntimeError("As configurações locais não foram inicializadas.")
+            if current["execution_product"] != product:
+                open_position = connection.execute(
+                    "SELECT 1 FROM positions WHERE status = 'open' LIMIT 1"
+                ).fetchone()
+                bot_enabled = connection.execute(
+                    "SELECT bot_enabled FROM settings WHERE id = 1"
+                ).fetchone()
+                if open_position or (bot_enabled and bot_enabled["bot_enabled"]):
+                    raise ValueError(
+                        "Desative o robô e feche as posições antes de trocar o produto de execução."
+                    )
+            connection.execute(
+                "UPDATE settings SET execution_product = ? WHERE id = 1",
+                (product,),
+            )
+            label = (
+                "Binance Futures Demo"
+                if product == "usdm_futures"
+                else "Binance Spot (ambiente de teste ativo)"
+            )
+            self._event(
+                connection, "Configurações", f"Produto de execução alterado para {label}."
+            )
 
     def set_bot_enabled(self, enabled: bool) -> None:
         """Liga/desliga o robô mestre."""
@@ -502,7 +685,7 @@ class Database:
         wallet.validate()
         return wallet
 
-    def save_wallet(self, wallet: SimulatedWallet) -> None:
+    def save_wallet(self, wallet: SimulatedWallet, *, record_event: bool = True) -> None:
         wallet.validate()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self.connection() as connection:
@@ -526,7 +709,8 @@ class Database:
                     now,
                 ),
             )
-            self._event(connection, "Carteira", "Carteira simulada atualizada.")
+            if record_event:
+                self._event(connection, "Carteira", "Carteira simulada atualizada.")
 
     def reset_wallet(self, initial_capital: float = 10000.0) -> SimulatedWallet:
         """Reseta a carteira para capital inicial."""

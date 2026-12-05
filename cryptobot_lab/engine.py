@@ -12,13 +12,31 @@ from cryptobot_lab.database import Database, Position, Trade, SimulatedWallet as
 
 @dataclass(frozen=True)
 class ExecutionResult:
-    """Resultado de uma execução simulada."""
+    """Resultado de uma tentativa de execução."""
     success: bool
     message: str
     position: Position | None = None
     trade: Trade | None = None
     wallet: DBWallet | None = None
     cost_breakdown: CostBreakdown | None = None
+
+
+def _trade_cost(trade: Trade) -> float:
+    """Custo total da execução, com compatibilidade para registros antigos."""
+    return float(trade.total_cost or trade.fee or 0.0)
+
+
+def remaining_entry_cost(position: Position, trades: list[Trade]) -> float:
+    """Custo de entrada ainda atribuível à quantidade que permanece aberta."""
+    entries = [trade for trade in trades if trade.is_entry]
+    entry_quantity = sum(float(trade.quantity) for trade in entries)
+    if entry_quantity > 0:
+        entry_cost = sum(_trade_cost(trade) for trade in entries)
+        return entry_cost * min(1.0, max(0.0, position.quantity) / entry_quantity)
+
+    # Compatibilidade com posições legadas que não têm trade de entrada.
+    closed_costs = sum(_trade_cost(trade) for trade in trades if not trade.is_entry)
+    return max(0.0, float(position.fees_paid) - closed_costs)
 
 
 class SimulatedWalletManager:
@@ -36,24 +54,36 @@ class SimulatedWalletManager:
             raise ValueError("Capital inicial deve ser positivo.")
         return self.db.reset_wallet(capital)
 
-    @staticmethod
-    def _unrealized_for(position: Position, mark: float) -> float:
-        """P&L flutuante líquido (já desconta taxas pagas na posição)."""
+    def _unrealized_for(self, position: Position, mark: float) -> float:
+        """P&L flutuante líquido, descontando só custos da parte ainda aberta."""
         if position.quantity <= 0:
             return 0.0
         if position.side == "long":
             pnl = (mark - position.avg_entry_price) * position.quantity
         else:
             pnl = (position.avg_entry_price - mark) * position.quantity
-        return pnl - position.fees_paid
+        trades = self.db.get_trades_for_position(position.id)
+        return pnl - remaining_entry_cost(position, trades)
 
-    def update_equity(self, current_btc_price: float) -> DBWallet:
+    def update_equity(self, current_prices: dict[str, float] | float) -> DBWallet:
         """Atualiza patrimônio total com base nas posições abertas."""
         wallet = self.db.load_wallet()
         positions = [p for p in self.db.get_all_positions() if p.status == "open"]
 
         unrealized = sum(
-            self._unrealized_for(position, current_btc_price) for position in positions
+            self._unrealized_for(
+                position,
+                (
+                    current_prices.get(position.symbol, position.current_price)
+                    if isinstance(current_prices, dict)
+                    else (
+                        current_prices
+                        if position.symbol == "BTCUSDT"
+                        else position.current_price
+                    )
+                ),
+            )
+            for position in positions
         )
         total_equity = wallet.available_balance + wallet.invested_capital + unrealized
 
@@ -140,17 +170,17 @@ class SimulatedWalletManager:
             unrealized_pnl=unrealized,
             updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
-        self.db.save_wallet(updated)
+        self.db.save_wallet(updated, record_event=False)
         return updated
 
 
 class ExecutionEngine:
-    """Motor de execução simulada de compras e vendas."""
+    """Motor de execução simulada e de ordens na Binance Demo/Testnet."""
 
     def __init__(
         self,
         database: Database,
-        cost_calculator_factory: Callable[[], CostCalculator] | None = None,
+        cost_calculator_factory: Callable[[str], CostCalculator | None] | None = None,
         demo_client_factory: Callable[[Any], Any] | None = None,
     ):
         self.db = database
@@ -159,8 +189,16 @@ class ExecutionEngine:
         self.demo_client_factory = demo_client_factory
         self.logger = logging.getLogger("cryptobot_lab.engine")
 
+    @staticmethod
+    def _environment_label(settings) -> str:
+        return (
+            "Binance Demo"
+            if settings.binance_environment == "demo"
+            else "Binance Testnet"
+        )
+
     def _entry_fee_share(self, position: Position, quantity: float) -> float:
-        """Parte da taxa de entrada que pertence à quantidade sendo encerrada.
+        """Parte dos custos de entrada que pertence à quantidade encerrada.
 
         Usa as taxas reais das ordens de compra gravadas para a posição. Sem
         isso, o P&L realizado da posição ficava maior que o P&L da corretora.
@@ -175,15 +213,15 @@ class ExecutionEngine:
             ]
         except Exception:
             entry_trades = []
-        entry_fees = sum(trade.fee for trade in entry_trades)
+        entry_costs = sum(_trade_cost(trade) for trade in entry_trades)
         # A fração usa a quantidade TOTAL comprada, não a quantidade restante:
         # em fechamentos parciais a taxa de entrada seria cobrada duas vezes.
         entry_quantity = sum(trade.quantity for trade in entry_trades)
         if entry_quantity <= 0:
             entry_quantity = position.quantity
-        if entry_quantity <= 0 or entry_fees <= 0:
+        if entry_quantity <= 0 or entry_costs <= 0:
             return 0.0
-        return entry_fees * min(1.0, quantity / entry_quantity)
+        return entry_costs * min(1.0, quantity / entry_quantity)
 
     def _build_demo_client(self, settings):
         """Cria o cliente da Binance usado para enviar ordens reais na Demo."""
@@ -193,9 +231,9 @@ class ExecutionEngine:
 
         return BinanceClient(settings)
 
-    def _get_cost_calculator(self) -> CostCalculator | None:
+    def _get_cost_calculator(self, symbol: str) -> CostCalculator | None:
         if self.cost_calculator_factory:
-            return self.cost_calculator_factory()
+            return self.cost_calculator_factory(symbol)
         return None
 
     def _round_qty(self, qty: float, step_size: float = 0.00001) -> float:
@@ -227,7 +265,8 @@ class ExecutionEngine:
         """
         Espelha o saldo em USDT da conta Demo na carteira local.
 
-        O saldo disponível para novas compras passa a ser o saldo livre da Demo,
+        O saldo disponível para novas compras passa a ser o saldo livre do
+        ambiente de teste ativo,
         e o capital investido é o custo das posições abertas registradas no app.
         """
         try:
@@ -267,7 +306,7 @@ class ExecutionEngine:
                     unrealized_pnl=unrealized,
                     updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 )
-                self.db.save_wallet(wallet)
+                self.db.save_wallet(wallet, record_event=False)
                 return wallet
 
             invested = sum(p.quantity * p.avg_entry_price for p in positions)
@@ -280,10 +319,10 @@ class ExecutionEngine:
                 unrealized_pnl=unrealized,
                 updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             )
-            self.db.save_wallet(wallet)
+            self.db.save_wallet(wallet, record_event=False)
             return wallet
         except Exception as exc:
-            self.logger.warning(f"Falha ao sincronizar carteira com a Demo: {exc}")
+            self.logger.warning(f"Falha ao sincronizar carteira da Binance: {exc}")
             return None
 
     def _execute_demo_buy(
@@ -296,7 +335,8 @@ class ExecutionEngine:
         usdt_amount: float | None,
         stop_price: float,
     ) -> ExecutionResult:
-        """Compra MARKET na Demo: abre long ou fecha short."""
+        """Compra MARKET no ambiente de teste ativo: abre long ou fecha short."""
+        environment_label = self._environment_label(settings)
         position = self.db.get_open_position(strategy_id)
         if position and position.side == "short":
             return self._execute_demo_buy_to_close_short(
@@ -313,11 +353,11 @@ class ExecutionEngine:
         try:
             client = self._build_demo_client(settings)
         except Exception as exc:
-            return ExecutionResult(False, f"Falha ao preparar cliente Demo: {exc}")
+            return ExecutionResult(False, f"Falha ao preparar cliente {environment_label}: {exc}")
         if not client.is_configured():
             return ExecutionResult(
                 False,
-                "Modo Demo ativo, mas as chaves da API não estão configuradas.",
+                f"Modo de teste ativo, mas as chaves da API para {environment_label} não estão configuradas.",
             )
 
         if quantity is not None:
@@ -331,6 +371,8 @@ class ExecutionEngine:
         if not filters.get("success"):
             return ExecutionResult(False, filters.get("message", "Falha ao consultar regras do par."))
         rules = filters["data"]
+        if rules.get("status") and rules["status"] != "TRADING":
+            return ExecutionResult(False, f"O par {symbol} não está habilitado para negociação.")
 
         balances = client.get_balances((rules["quote_asset"],))
         if not balances.get("success"):
@@ -340,11 +382,11 @@ class ExecutionEngine:
         # Nunca gasta mais do que o saldo livre (com folga para oscilação do preço).
         quote_amount = round(min(quote_amount, free_quote * 0.999), 8)
         if quote_amount <= 0:
-            return ExecutionResult(False, "Saldo disponível insuficiente na conta Demo.")
+            return ExecutionResult(False, f"Saldo disponível insuficiente na conta {environment_label}.")
         if quote_amount < rules["min_notional"]:
             return ExecutionResult(
                 False,
-                f"Ordem abaixo do mínimo da Demo: {quote_amount:.2f} {rules['quote_asset']} "
+                f"Ordem abaixo do mínimo de {environment_label}: {quote_amount:.2f} {rules['quote_asset']} "
                 f"< {rules['min_notional']:.2f}.",
             )
 
@@ -356,12 +398,18 @@ class ExecutionEngine:
             placed["order"], rules["base_asset"], rules["quote_asset"]
         )
         if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
-            return ExecutionResult(False, "A Demo não executou a ordem de compra.")
+            return ExecutionResult(False, f"{environment_label} não executou a ordem de compra.")
         # Arredonda para o step negociável: a posição precisa ser vendável
         # exatamente pela quantidade registrada.
-        net_qty = self._round_qty(fill["net_base_qty"], rules["step_size"])
+        market_step = rules.get("market_step_size", rules["step_size"])
+        net_qty = self._round_qty(fill["net_base_qty"], market_step)
         if net_qty <= 0:
             return ExecutionResult(False, "Quantidade líquida recebida inválida.")
+        if net_qty < rules.get("market_min_qty", rules["min_qty"]):
+            return ExecutionResult(
+                False,
+                "A quantidade líquida comprada ficou abaixo do mínimo negociável para ordens MARKET.",
+            )
 
         avg_price = fill["avg_price"]
         now = self._order_time(fill.get("transact_time")) or datetime.now(
@@ -389,10 +437,10 @@ class ExecutionEngine:
             position_id = self.db.create_position(position)
             position = Position(**{**position.__dict__, "id": position_id})
         except Exception as exc:
-            self.logger.exception("Compra Demo executada sem registro local")
+            self.logger.exception("Compra em conta de teste executada sem registro local")
             return ExecutionResult(
                 False,
-                f"A Demo executou a compra (ordem {fill['order_id']}), mas o app não gravou "
+                f"{environment_label} executou a compra (ordem {fill['order_id']}), mas o app não gravou "
                 f"a posição: {exc}",
             )
 
@@ -426,7 +474,7 @@ class ExecutionEngine:
         return ExecutionResult(
             success=True,
             message=(
-                f"Compra DEMO executada: {net_qty:.8f} {symbol} @ {avg_price:,.2f} "
+                f"Compra {environment_label} executada: {net_qty:.8f} {symbol} @ {avg_price:,.2f} "
                 f"(ordem {fill['order_id']})"
             ),
             position=position,
@@ -444,7 +492,8 @@ class ExecutionEngine:
         quantity: float | None,
         usdt_amount: float | None,
     ) -> ExecutionResult:
-        """Fecha short: no modo Demo usa fechamento simulado (Spot não tem short nativo)."""
+        """Fecha short legado local; Spot Demo/Testnet não abre short nativo."""
+        environment_label = self._environment_label(settings)
         if quantity is None and usdt_amount is not None:
             quantity = usdt_amount / price
         elif quantity is None:
@@ -453,7 +502,7 @@ class ExecutionEngine:
         if quantity <= 0:
             return ExecutionResult(False, "Quantidade inválida para fechar short.")
 
-        calculator = self._get_cost_calculator()
+        calculator = self._get_cost_calculator(symbol)
         total_cost = 0.0
         fee = 0.0
         spread_cost = 0.0
@@ -533,7 +582,7 @@ class ExecutionEngine:
         self.sync_wallet_from_demo(price, realized_delta=net_pnl)
         return ExecutionResult(
             success=True,
-            message=f"Short DEMO fechado: {quantity} {symbol} @ {price:,.2f} | P&L: {net_pnl:.2f} USDT",
+            message=f"Short local fechado ({environment_label}): {quantity} {symbol} @ {price:,.2f} | P&L: {net_pnl:.2f} USDT",
             position=self.db.get_position(position.id),
             trade=trade,
             wallet=self.db.load_wallet(),
@@ -550,7 +599,8 @@ class ExecutionEngine:
         close_position: bool,
         stop_price: float = 0.0,
     ) -> ExecutionResult:
-        """Venda MARKET na Demo: fecha posição long."""
+        """Venda MARKET no ambiente de teste ativo: fecha posição long."""
+        environment_label = self._environment_label(settings)
         position = self.db.get_open_position(strategy_id)
         if not position or position.side != "long":
             return ExecutionResult(
@@ -561,24 +611,32 @@ class ExecutionEngine:
         try:
             client = self._build_demo_client(settings)
         except Exception as exc:
-            return ExecutionResult(False, f"Falha ao preparar cliente Demo: {exc}")
+            return ExecutionResult(False, f"Falha ao preparar cliente {environment_label}: {exc}")
         if not client.is_configured():
             return ExecutionResult(
                 False,
-                "Modo Demo ativo, mas as chaves da API não estão configuradas.",
+                f"Modo de teste ativo, mas as chaves da API para {environment_label} não estão configuradas.",
             )
 
         filters = client.get_symbol_filters(symbol)
         if not filters.get("success"):
             return ExecutionResult(False, filters.get("message", "Falha ao consultar regras do par."))
         rules = filters["data"]
+        if rules.get("status") and rules["status"] != "TRADING":
+            return ExecutionResult(False, f"O par {symbol} não está habilitado para negociação.")
 
         sell_qty = position.quantity if (quantity is None or close_position) else min(
             quantity, position.quantity
         )
-        sell_qty = self._round_qty(sell_qty, rules["step_size"])
+        market_step = rules.get("market_step_size", rules["step_size"])
+        sell_qty = self._round_qty(sell_qty, market_step)
         if sell_qty <= 0:
             return ExecutionResult(False, "Quantidade de venda inválida após arredondamento.")
+        if sell_qty < rules.get("market_min_qty", rules["min_qty"]):
+            return ExecutionResult(
+                False,
+                "A quantidade de venda está abaixo do mínimo negociável para ordens MARKET.",
+            )
 
         placed = client.place_market_sell(symbol, sell_qty)
         if not placed.get("success"):
@@ -588,7 +646,7 @@ class ExecutionEngine:
             placed["order"], rules["base_asset"], rules["quote_asset"]
         )
         if fill["executed_qty"] <= 0 or fill["avg_price"] <= 0:
-            return ExecutionResult(False, "A Demo não executou a ordem de venda.")
+            return ExecutionResult(False, f"{environment_label} não executou a ordem de venda.")
 
         avg_price = fill["avg_price"]
         gross_pnl = (avg_price - position.avg_entry_price) * fill["executed_qty"]
@@ -654,7 +712,7 @@ class ExecutionEngine:
         return ExecutionResult(
             success=True,
             message=(
-                f"Venda DEMO executada: {fill['executed_qty']:.8f} {symbol} @ "
+                f"Venda {environment_label} executada: {fill['executed_qty']:.8f} {symbol} @ "
                 f"{avg_price:,.2f} | P&L: {net_pnl:.2f} USDT (ordem {fill['order_id']})"
             ),
             position=self.db.get_position(position.id),
@@ -673,11 +731,14 @@ class ExecutionEngine:
         stop_price: float = 0.0,
     ) -> ExecutionResult:
         """
-        Executa compra simulada.
+        Executa uma compra simulada ou envia uma compra à conta de teste ativa.
 
         - Sem posição aberta: abre LONG.
         - Com posição SHORT aberta: fecha (total ou parcial) o SHORT.
         """
+        if price <= 0:
+            return ExecutionResult(False, "Preço de referência deve ser positivo.")
+
         position = self.db.get_open_position(strategy_id)
         if position and position.side == "long":
             return ExecutionResult(False, "Já existe posição long aberta para esta estratégia.")
@@ -685,6 +746,11 @@ class ExecutionEngine:
             return ExecutionResult(
                 False,
                 "Operação recusada: toda entrada precisa de stop loss.",
+            )
+        if position is None and stop_price >= price:
+            return ExecutionResult(
+                False,
+                "Operação recusada: em uma entrada long, o stop precisa ficar abaixo do preço.",
             )
 
         settings = self.db.load_settings()
@@ -713,7 +779,7 @@ class ExecutionEngine:
             return ExecutionResult(False, msg)
 
         cost_breakdown = None
-        calculator = self._get_cost_calculator()
+        calculator = self._get_cost_calculator(symbol)
         total_cost = 0.0
         fee = 0.0
         spread_cost = 0.0
@@ -816,7 +882,7 @@ class ExecutionEngine:
         if quantity <= 0:
             return ExecutionResult(False, "Quantidade inválida para fechar short.")
 
-        calculator = self._get_cost_calculator()
+        calculator = self._get_cost_calculator(position.symbol)
         total_cost = 0.0
         fee = 0.0
         spread_cost = 0.0
@@ -917,7 +983,7 @@ class ExecutionEngine:
         stop_price: float = 0.0,
     ) -> ExecutionResult:
         """
-        Executa venda simulada.
+        Executa uma venda simulada ou envia uma venda à conta de teste ativa.
 
         - Com posição LONG aberta: fecha (total ou parcial) o LONG.
         - Sem posição aberta: recusa (o app não abre shorts).
@@ -953,7 +1019,7 @@ class ExecutionEngine:
             return ExecutionResult(False, "Quantidade inválida.")
 
         cost_breakdown = None
-        calculator = self._get_cost_calculator()
+        calculator = self._get_cost_calculator(position.symbol)
         total_cost = 0.0
         fee = 0.0
         spread_cost = 0.0
@@ -1072,15 +1138,19 @@ class ExecutionEngine:
         )
         self.db.update_position(updated)
         
-        # Atualiza unrealized P&L na carteira
-        if position.side == "long":
-            unrealized = (current_price - position.avg_entry_price) * position.quantity
-        else:
-            unrealized = (position.avg_entry_price - current_price) * position.quantity
-        unrealized -= position.fees_paid
-        
+        # A carteira armazena o agregado de todas as posições, não apenas a
+        # última que recebeu atualização de preço.
+        open_positions = [
+            item for item in self.db.get_all_positions() if item.status == "open"
+        ]
+        unrealized = sum(
+            self.wallet_manager._unrealized_for(
+                item, item.current_price or item.avg_entry_price
+            )
+            for item in open_positions
+        )
         self.wallet_manager.update_unrealized_pnl(unrealized)
-        
+
         return updated
 
     def check_stop_loss(self, strategy_id: str, current_price: float) -> bool:

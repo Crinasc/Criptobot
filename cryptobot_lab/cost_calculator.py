@@ -154,31 +154,43 @@ class CostCalculator:
             spread_cost_exit = quantity * (self.book_ticker.ask_price - self.book_ticker.mid_price)
         spread_cost = spread_cost_entry + spread_cost_exit
 
-        # Slippage estimado via profundidade do livro
+        # Slippage é apenas o custo além do melhor nível do livro. O spread
+        # já é contabilizado separadamente acima.
         slippage_cost = 0.0
         slippage_pct = 0.0
         if self.depth and slippage_qty > 0:
             if side == "buy":
-                # Compra no ask: estima preço médio de execução consumindo asks
                 avg_entry = self.depth.estimate_avg_price(self.depth.asks, slippage_qty)
-                # Vende no bid: estima preço médio consumindo bids
                 avg_exit = self.depth.estimate_avg_price(self.depth.bids, slippage_qty)
+                slippage_entry = (
+                    max(0.0, avg_entry - self.book_ticker.ask_price) * quantity
+                    if avg_entry is not None
+                    else 0.0
+                )
+                slippage_exit = (
+                    max(0.0, self.book_ticker.bid_price - avg_exit) * quantity
+                    if avg_exit is not None
+                    else 0.0
+                )
             else:
-                # Vende no bid (short entry)
                 avg_entry = self.depth.estimate_avg_price(self.depth.bids, slippage_qty)
-                # Compra no ask (short exit)
                 avg_exit = self.depth.estimate_avg_price(self.depth.asks, slippage_qty)
-
-            if avg_entry is not None and avg_exit is not None:
-                # Slippage = diferença entre preço de referência e preço estimado de execução
-                if side == "buy":
-                    slippage_entry = (avg_entry - entry_price) * quantity
-                    slippage_exit = (exit_price - avg_exit) * quantity
-                else:
-                    slippage_entry = (entry_price - avg_entry) * quantity
-                    slippage_exit = (avg_exit - exit_price) * quantity
-                slippage_cost = slippage_entry + slippage_exit
-                slippage_pct = (slippage_cost / (quantity * entry_price)) * 100 if entry_price > 0 else 0.0
+                slippage_entry = (
+                    max(0.0, self.book_ticker.bid_price - avg_entry) * quantity
+                    if avg_entry is not None
+                    else 0.0
+                )
+                slippage_exit = (
+                    max(0.0, avg_exit - self.book_ticker.ask_price) * quantity
+                    if avg_exit is not None
+                    else 0.0
+                )
+            slippage_cost = slippage_entry + slippage_exit
+            slippage_pct = (
+                (slippage_cost / (quantity * entry_price)) * 100
+                if quantity > 0 and entry_price > 0
+                else 0.0
+            )
 
         total_costs = buy_fee + sell_fee + spread_cost + slippage_cost
         net_profit = gross_value - total_costs
@@ -231,7 +243,16 @@ class CostCalculator:
             levels = self.depth.asks if is_buy else self.depth.bids
             avg_price = self.depth.estimate_avg_price(levels, slippage_qty)
             if avg_price is not None:
-                slippage_cost = abs(avg_price - price) * quantity
+                touch = (
+                    self.book_ticker.ask_price
+                    if is_buy
+                    else self.book_ticker.bid_price
+                )
+                slippage_cost = (
+                    max(0.0, avg_price - touch) * quantity
+                    if is_buy
+                    else max(0.0, touch - avg_price) * quantity
+                )
 
         return {
             "fee": fee,

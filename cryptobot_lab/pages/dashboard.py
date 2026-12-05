@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 
 from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.engine import remaining_entry_cost
 from cryptobot_lab.account_analytics import (
     holdings_from_snapshot,
     prices_from_snapshot,
@@ -67,7 +68,9 @@ def _prices_for_positions(database: Database, snapshot: dict | None) -> dict[str
     return prices
 
 
-def _render_open_positions(positions: list, prices: dict[str, float]) -> None:
+def _render_open_positions(
+    positions: list, prices: dict[str, float], database: Database
+) -> None:
     """Cartão de cada operação aberta, com resultado líquido das taxas pagas."""
     section_header(
         "Posições abertas",
@@ -82,7 +85,10 @@ def _render_open_positions(positions: list, prices: dict[str, float]) -> None:
             gross = (mark - position.avg_entry_price) * quantity
         else:
             gross = (position.avg_entry_price - mark) * quantity
-        net = gross - float(position.fees_paid)
+        open_entry_cost = remaining_entry_cost(
+            position, database.get_trades_for_position(position.id)
+        )
+        net = float(position.realized_pnl) + gross - open_entry_cost
         stop = float(position.stop_price)
         if stop > 0:
             distance = (
@@ -210,8 +216,6 @@ def dashboard(
             # Disponível é o que não está travado em ordem. Cripto livre não é
             # operação em andamento: a Binance só mostra ordem aberta quando há saldo bloqueado.
             available_usdt = float(snapshot.get("cash_usdt", 0.0) or 0.0)
-            if available_usdt <= 0:
-                available_usdt = float(snapshot.get("available_usdt", 0.0) or 0.0)
             capital_in_operation = locked_usdt + position_value
             pct_operation = (
                 (capital_in_operation / total_balance * 100) if total_balance > 0 else 0.0
@@ -312,7 +316,7 @@ def dashboard(
         )
 
         if open_positions:
-            _render_open_positions(open_positions, position_prices)
+            _render_open_positions(open_positions, position_prices, database)
 
         period = _period_from_query()
         period_days = {"7D": 7, "30D": 30, "90D": 90}.get(period)

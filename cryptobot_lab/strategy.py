@@ -117,7 +117,9 @@ class StrategyBase(ABC):
         """Quantidade por risco (%), limitada por max_position_pct e saldo livre."""
         if entry_price <= 0 or stop_price <= 0:
             return 0.0
-        stop_distance = abs(entry_price - stop_price)
+        # Estratégias atuais são long-only: stop acima/igual à entrada não é
+        # uma distância de risco válida e faria a posição fechar imediatamente.
+        stop_distance = entry_price - stop_price
         if stop_distance <= 0:
             return 0.0
 
@@ -169,15 +171,25 @@ class StrategyBase(ABC):
         }
 
     # ---------- apoio ----------
-    def _trail_stop(self, close: float, atr: Optional[float], multiplier: float) -> None:
-        """Sobe o stop a uma distância real (ATR), nunca a zero."""
-        if self.position is None or not atr or atr <= 0:
-            return
+    def _trail_stop(
+        self, close: float, atr: Optional[float], multiplier: float
+    ) -> bool:
+        """Sobe o stop por ATR, sem colocá-lo no preço atual ou acima dele."""
+        if (
+            self.position is None
+            or not atr
+            or atr <= 0
+            or multiplier <= 0
+            or close <= 0
+        ):
+            return False
         new_stop = close - atr * multiplier
-        if new_stop > self.position.stop_price:
+        if self.position.stop_price < new_stop < close:
             updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
             if updated is not None:
                 self.position = updated
+                return updated.stop_price == new_stop
+        return False
 
 
 class EmaFlowStrategy(StrategyBase):
@@ -236,7 +248,19 @@ class EmaFlowStrategy(StrategyBase):
         return Signal(SignalType.NONE, candle.close)
 
     def on_price_update(self, price: float) -> Signal:
-        # O stop entre candles é aplicado pelo motor para todas as posições.
+        self.position = self.db.get_open_position(self.strategy_id)
+        if self.position is None:
+            return Signal(SignalType.NONE, price)
+        atr = self.indicators.atr.get_last() if self.indicators.atr else None
+        if self._trail_stop(
+            price, atr, self._num("atr_multiplier_trailing", 2.0)
+        ):
+            return Signal(
+                SignalType.UPDATE_STOP,
+                price,
+                stop_price=self.position.stop_price,
+                reason="trailing ATR atualizado pelo preço",
+            )
         return Signal(SignalType.NONE, price)
 
 
@@ -268,7 +292,11 @@ class SupertrendSarStrategy(StrategyBase):
         self._sync_position(candle)
         if self.position:
             line = vals.get("super_trend")
-            if line is not None and line > self.position.stop_price:
+            if (
+                line is not None
+                and line > self.position.stop_price
+                and line < candle.close
+            ):
                 updated = self.engine.update_trailing_stop(self.strategy_id, line)
                 if updated is not None:
                     self.position = updated
@@ -298,6 +326,28 @@ class SupertrendSarStrategy(StrategyBase):
         return Signal(SignalType.NONE, candle.close)
 
     def on_price_update(self, price: float) -> Signal:
+        self.position = self.db.get_open_position(self.strategy_id)
+        if self.position is None:
+            return Signal(SignalType.NONE, price)
+        line = (
+            self.indicators.super_trend.get_last()
+            if self.indicators.super_trend
+            else None
+        )
+        if (
+            line is not None
+            and line < price
+            and self.position.stop_price < line
+        ):
+            updated = self.engine.update_trailing_stop(self.strategy_id, line)
+            if updated is not None:
+                self.position = updated
+                return Signal(
+                    SignalType.UPDATE_STOP,
+                    price,
+                    stop_price=updated.stop_price,
+                    reason="trailing SuperTrend atualizado",
+                )
         return Signal(SignalType.NONE, price)
 
 
@@ -331,7 +381,10 @@ class DonchianTurtleStrategy(StrategyBase):
             )
             return Signal(SignalType.NONE, candle.close, reason="posicao aberta")
 
-        upper = vals.get("donchian_upper")
+        # Rompimento deve ser comparado ao canal formado antes deste candle.
+        # O canal atual já inclui candle.high e, portanto, candle.close jamais
+        # poderia ficar acima dele em um candle OHLC válido.
+        upper = vals.get("donchian_prev_upper")
         if self._can_enter(candle.timestamp) and upper is not None and candle.close > upper:
             atr = vals.get("atr") or 0.0
             stop = candle.close - atr * self._num("atr_multiplier_stop", 2.5)
@@ -349,6 +402,19 @@ class DonchianTurtleStrategy(StrategyBase):
         return Signal(SignalType.NONE, candle.close)
 
     def on_price_update(self, price: float) -> Signal:
+        self.position = self.db.get_open_position(self.strategy_id)
+        if self.position is None:
+            return Signal(SignalType.NONE, price)
+        atr = self.indicators.atr.get_last() if self.indicators.atr else None
+        if self._trail_stop(
+            price, atr, self._num("trailing_atr_multiplier", 1.5)
+        ):
+            return Signal(
+                SignalType.UPDATE_STOP,
+                price,
+                stop_price=self.position.stop_price,
+                reason="trailing ATR atualizado pelo preço",
+            )
         return Signal(SignalType.NONE, price)
 
 

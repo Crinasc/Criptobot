@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.database import Database, Position, Settings
 from cryptobot_lab.logging_setup import configure_logging
 
 
@@ -48,17 +48,25 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(loaded.binance_api_key, "key_12345678901234567890")
         self.assertEqual(loaded.binance_api_secret, "sec_12345678901234567890")
         self.assertFalse(loaded.binance_connected)
+        self.assertFalse(loaded.binance_can_trade)
         self.assertEqual(loaded.binance_last_checked_at, "")
         self.assertEqual(loaded.binance_environment, "demo")
         self.assertEqual(loaded.binance_testnet_api_key, "")
         self.assertEqual(loaded.binance_testnet_api_secret, "")
         self.assertFalse(loaded.binance_testnet_connected)
+        self.assertFalse(loaded.binance_testnet_can_trade)
         self.assertEqual(loaded.binance_testnet_last_checked_at, "")
 
     def test_binance_settings_and_connection_status_persist(self):
         api_key = "test_key_1234567890123456789012345678"
         api_secret = "test_secret_1234567890123456789012345678"
-        settings = Settings(binance_api_key=api_key, binance_api_secret=api_secret, binance_connected=True, binance_last_checked_at="02/12/2026 14:20:00")
+        settings = Settings(
+            binance_api_key=api_key,
+            binance_api_secret=api_secret,
+            binance_connected=True,
+            binance_can_trade=True,
+            binance_last_checked_at="02/12/2026 14:20:00",
+        )
         self.database.save_settings(settings)
 
         reopened = Database(self.path)
@@ -68,6 +76,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(loaded.binance_api_key, api_key)
         self.assertEqual(loaded.binance_api_secret, api_secret)
         self.assertTrue(loaded.binance_connected)
+        self.assertTrue(loaded.binance_can_trade)
         self.assertEqual(loaded.binance_last_checked_at, "02/12/2026 14:20:00")
 
     def test_invalid_settings_do_not_change_database(self):
@@ -91,6 +100,48 @@ class DatabaseTests(unittest.TestCase):
         self.database.save_settings(Settings(binance_api_key="a" * 25, binance_api_secret="b" * 25, binance_connected=True, binance_last_checked_at="02/12/2026 14:20:00"))
         self.database.save_settings(Settings())
         self.assertEqual(self.database.load_settings(), Settings())
+
+    def test_execution_context_cannot_change_with_open_position(self):
+        self.database.create_position(
+            Position(
+                symbol="BTCUSDT",
+                quantity=0.01,
+                entry_price=50000.0,
+                avg_entry_price=50000.0,
+                current_price=50000.0,
+                stop_price=49000.0,
+                strategy_id="ema_flow",
+            )
+        )
+
+        with self.assertRaisesRegex(ValueError, "Desative o robô"):
+            self.database.set_execution_mode("demo")
+        with self.assertRaisesRegex(ValueError, "Desative o robô"):
+            self.database.save_settings(Settings(binance_environment="testnet"))
+
+        self.assertEqual(self.database.load_settings(), Settings())
+
+    def test_bot_toggle_is_allowed_with_open_position(self):
+        self.database.create_position(
+            Position(
+                symbol="BTCUSDT",
+                quantity=0.01,
+                entry_price=50000.0,
+                avg_entry_price=50000.0,
+                current_price=50000.0,
+                stop_price=49000.0,
+                strategy_id="ema_flow",
+            )
+        )
+        self.database.set_bot_enabled(False)
+        self.assertFalse(self.database.load_settings().bot_enabled)
+
+    def test_execution_context_cannot_change_while_bot_is_enabled(self):
+        self.database.set_bot_enabled(True)
+        with self.assertRaisesRegex(ValueError, "Desative o robô"):
+            self.database.set_execution_mode("demo")
+        with self.assertRaisesRegex(ValueError, "Desative o robô"):
+            self.database.save_settings(Settings(binance_environment="testnet"))
 
 
 class LoggingTests(unittest.TestCase):

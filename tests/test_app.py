@@ -210,9 +210,69 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("ETH/USDT", body)
         self.assertNotIn("SOL/USDT", body)
 
+    def test_partial_position_transaction_rows_split_realized_and_open_pnl(self):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        position_id = self.db.create_position(
+            Position(
+                symbol="BTCUSDT",
+                side="long",
+                quantity=0.1,
+                entry_price=50000.0,
+                avg_entry_price=50000.0,
+                current_price=51000.0,
+                stop_price=49000.0,
+                strategy_id="ema_flow",
+                status="open",
+                opened_at=now,
+                realized_pnl=90.0,
+                fees_paid=15.0,
+            )
+        )
+        self.db.create_trade(
+            Trade(
+                position_id=position_id,
+                symbol="BTCUSDT",
+                side="buy",
+                quantity=0.2,
+                price=50000.0,
+                fee=10.0,
+                total_cost=10.0,
+                is_entry=True,
+                executed_at=now,
+                strategy_id="ema_flow",
+            )
+        )
+        self.db.create_trade(
+            Trade(
+                position_id=position_id,
+                symbol="BTCUSDT",
+                side="sell",
+                quantity=0.1,
+                price=51000.0,
+                fee=5.0,
+                total_cost=5.0,
+                is_entry=False,
+                executed_at=now,
+                strategy_id="ema_flow",
+            )
+        )
+
+        from cryptobot_lab.transaction_view import load_transaction_rows
+
+        rows = load_transaction_rows(self.db)
+        buy_row = next(row for row in rows if row["side"] == "buy")
+        sell_row = next(row for row in rows if row["side"] == "sell")
+
+        self.assertAlmostEqual(buy_row["pnl"], 95.0)
+        self.assertAlmostEqual(sell_row["pnl"], 90.0)
+
     @patch(
         "cryptobot_lab.pages.settings.BinanceClient.test_connection",
-        return_value={"success": True, "message": "Conectado ao Binance Demo com sucesso."},
+        return_value={
+            "success": True,
+            "can_trade": True,
+            "message": "Conectado e com permissão de negociação.",
+        },
     )
     def test_save_and_test_shows_connected(self, _mock_test):
         app = self._run_page(

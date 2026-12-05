@@ -84,6 +84,70 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.engine.reload_strategies()
         self.assertTrue(self.engine.strategies["ema_flow"].entries_enabled)
 
+    def test_settings_read_failure_blocks_new_entries(self):
+        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
+        self.db.toggle_strategy("ema_flow", True)
+        self.engine.reload_strategies()
+        strategy = self.engine.strategies["ema_flow"]
+        self.assertTrue(strategy.entries_enabled)
+
+        with patch.object(self.db, "load_settings", side_effect=RuntimeError("db busy")):
+            self.engine.reload_strategies()
+
+        self.assertFalse(strategy.entries_enabled)
+
+    def test_simulated_costs_use_validated_account_commission(self):
+        settings = replace(
+            self.db.load_settings(),
+            binance_api_key="k" * 30,
+            binance_api_secret="s" * 30,
+            binance_connected=True,
+            binance_last_checked_at="2026-12-05 12:00:00",
+        )
+        self.db.save_settings(settings)
+        with patch("cryptobot_lab.binance_client.BinanceClient") as client_factory:
+            client = client_factory.return_value
+            client.is_configured.return_value = True
+            client.get_account_commission.return_value = {
+                "success": True,
+                "data": {
+                    "maker_commission": 0.001,
+                    "taker_commission": 0.001,
+                    "buyer_commission": 0.001,
+                    "seller_commission": 0.001,
+                    "discount_enabled_account": False,
+                    "discount_enabled_symbol": False,
+                    "discount_asset": "",
+                    "discount_rate": 0.0,
+                },
+            }
+            client.get_book_ticker.return_value = {
+                "success": True,
+                "data": {
+                    "bid_price": 49999.0,
+                    "bid_qty": 1.0,
+                    "ask_price": 50001.0,
+                    "ask_qty": 1.0,
+                    "spread": 2.0,
+                    "spread_pct": 0.004,
+                    "mid_price": 50000.0,
+                },
+            }
+            client.get_depth.return_value = {
+                "success": True,
+                "data": {
+                    "bids": [(49999.0, 1.0)],
+                    "asks": [(50001.0, 1.0)],
+                    "estimate_avg_price": lambda levels, quantity: levels[0][0],
+                },
+            }
+
+            calculator = self.engine._cost_calculator_for_symbol("BTCUSDT")
+
+        self.assertIsNotNone(calculator)
+        self.assertEqual(calculator.commission.symbol, "BTCUSDT")
+        self.assertEqual(calculator.book_ticker.ask_price, 50001.0)
+
     def test_disabling_strategy_without_bot_keeps_entries_blocked(self):
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
         self.db.toggle_strategy("ema_flow", True)

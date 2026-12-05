@@ -22,6 +22,24 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed
 
 
+def _fifo_sort_key(trade: Any) -> tuple[datetime, int, int]:
+    """Desempata execuções no mesmo segundo pela ordem persistida/da corretora."""
+    executed_at = _parse_time(getattr(trade, "executed_at", ""))
+    if executed_at is None:
+        executed_at = datetime.min.replace(tzinfo=timezone.utc)
+
+    sequence = int(getattr(trade, "id", 0) or 0)
+    if sequence <= 0:
+        order_id = str(getattr(trade, "exchange_order_id", "") or "").split(":")[-1]
+        if order_id.isdigit():
+            sequence = int(order_id)
+
+    # Em registros sem ID ordenável, entrada antes de saída evita descartar
+    # uma compra/venda que ocorreu no mesmo segundo.
+    tie_break = 0 if getattr(trade, "is_entry", False) else 1
+    return executed_at, sequence, tie_break
+
+
 def trade_environment(trade: Any) -> str:
     """Ambiente de origem de uma ordem real (demo/testnet)."""
     breakdown = trade.cost_breakdown if isinstance(trade.cost_breakdown, dict) else {}
@@ -112,11 +130,7 @@ def _fifo(
     sales: list[tuple[datetime | None, float, int, str]] = []
     buy_realized: dict[str, float] = {}
 
-    ordered = sorted(
-        real_trades(trades, environment),
-        key=lambda trade: _parse_time(trade.executed_at)
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+    ordered = sorted(real_trades(trades, environment), key=_fifo_sort_key)
     pending_out = _unexplained_outflow(ordered, holdings) if holdings is not None else {}
 
     def _credit_buy(lot: list[Any], pnl_value: float) -> None:

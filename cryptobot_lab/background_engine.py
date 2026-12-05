@@ -16,6 +16,12 @@ from typing import Callable, Optional
 
 from cryptobot_lab.database import Database, Position, Settings
 from cryptobot_lab.engine import ExecutionEngine
+from cryptobot_lab.cost_calculator import (
+    BookTickerInfo,
+    CommissionInfo,
+    CostCalculator,
+    DepthInfo,
+)
 from cryptobot_lab.indicators import Candle
 from cryptobot_lab.strategy import SignalType, StrategyBase, build_strategy
 
@@ -52,10 +58,14 @@ class BackgroundEngine:
 
         # Cliente Binance para dados de mercado (público, não precisa de API key)
         self.market_client = None
+        self._market_environment = settings.binance_environment
         self._init_market_client()
 
         # Engine de execução
-        self.engine = ExecutionEngine(self.db)
+        self.engine = ExecutionEngine(
+            self.db,
+            cost_calculator_factory=self._cost_calculator_for_symbol,
+        )
 
         # Estratégias
         self.strategies: dict[str, StrategyBase] = {}
@@ -86,13 +96,102 @@ class BackgroundEngine:
         # Carrega o estado inicial (ativa estratégias habilitadas / recupera posições)
         self._sync_strategies()
 
+    def _cost_calculator_for_symbol(self, symbol: str) -> CostCalculator | None:
+        """Estima custos simulados com comissão e livro atuais, quando conectados."""
+        try:
+            settings = self.db.load_settings()
+            if settings.binance_environment == "demo":
+                validated = (
+                    settings.binance_connected
+                    and settings.binance_api_key
+                    and settings.binance_api_secret
+                    and settings.binance_last_checked_at
+                )
+            else:
+                validated = (
+                    settings.binance_testnet_connected
+                    and settings.binance_testnet_api_key
+                    and settings.binance_testnet_api_secret
+                    and settings.binance_testnet_last_checked_at
+                )
+            if not validated:
+                return None
+
+            from cryptobot_lab.binance_client import BinanceClient
+
+            client = BinanceClient(settings, timeout=5)
+            commission_result = client.get_account_commission(symbol)
+            book_result = client.get_book_ticker(symbol)
+            if not commission_result.get("success") or not book_result.get("success"):
+                self.logger.warning(
+                    "Custos simulados indisponíveis para %s; a operação será "
+                    "calculada sem custos estimados.",
+                    symbol,
+                )
+                return None
+
+            commission = commission_result["data"]
+            book = book_result["data"]
+            depth_result = client.get_depth(symbol)
+            depth = None
+            if depth_result.get("success"):
+                raw_depth = depth_result["data"]
+                depth = DepthInfo(
+                    symbol=symbol,
+                    bids=raw_depth["bids"],
+                    asks=raw_depth["asks"],
+                    estimate_avg_price=raw_depth["estimate_avg_price"],
+                )
+
+            return CostCalculator(
+                commission=CommissionInfo(
+                    symbol=symbol,
+                    maker_commission=commission["maker_commission"],
+                    taker_commission=commission["taker_commission"],
+                    buyer_commission=commission["buyer_commission"],
+                    seller_commission=commission["seller_commission"],
+                    discount_enabled_account=commission["discount_enabled_account"],
+                    discount_enabled_symbol=commission["discount_enabled_symbol"],
+                    discount_asset=commission["discount_asset"],
+                    discount_rate=commission["discount_rate"],
+                ),
+                book_ticker=BookTickerInfo(
+                    symbol=symbol,
+                    bid_price=book["bid_price"],
+                    bid_qty=book["bid_qty"],
+                    ask_price=book["ask_price"],
+                    ask_qty=book["ask_qty"],
+                    spread=book["spread"],
+                    spread_pct=book["spread_pct"],
+                    mid_price=book["mid_price"],
+                ),
+                depth=depth,
+            )
+        except Exception:
+            self.logger.exception(
+                "Falha ao carregar custos simulados para %s; custos não serão estimados.",
+                symbol,
+            )
+            return None
+
     def _init_market_client(self):
-        """Inicializa cliente para dados de mercado público."""
+        """Inicializa cliente público no mesmo ambiente Spot ativo."""
         try:
             # Cliente sem autenticação para dados públicos
             from binance.client import Client
 
-            self.market_client = Client(None, None, {"timeout": 15})
+            environment_kwargs = (
+                {"demo": True} if self.settings.binance_environment == "demo"
+                else {"testnet": True}
+            )
+            self.market_client = Client(
+                None,
+                None,
+                {"timeout": 15},
+                ping=False,
+                **environment_kwargs,
+            )
+            self._market_environment = self.settings.binance_environment
             # python-binance usa requests internamente; garantimos timeout padrão.
             if hasattr(self.market_client, "session"):
                 self.market_client.session.request = self._wrap_requests_timeout(
@@ -122,10 +221,28 @@ class BackgroundEngine:
         """
         with self._lock:
             try:
-                bot_enabled = self.db.load_settings().bot_enabled
+                settings = self.db.load_settings()
+                bot_enabled = settings.bot_enabled
+                if settings.binance_environment != self._market_environment:
+                    self.settings = settings
+                    self._init_market_client()
+                else:
+                    self.settings = settings
             except Exception:
-                bot_enabled = True
-            configs = {config.id: config for config in self.db.load_strategies()}
+                self.logger.exception(
+                    "Falha ao ler o controle global; novas entradas bloqueadas."
+                )
+                bot_enabled = False
+
+            try:
+                configs = {config.id: config for config in self.db.load_strategies()}
+            except Exception:
+                self.logger.exception(
+                    "Falha ao ler estratégias; novas entradas bloqueadas."
+                )
+                for strategy in self.strategies.values():
+                    strategy.entries_enabled = False
+                return
 
             for strategy_id, config in configs.items():
                 existing = self.strategies.get(strategy_id)
@@ -358,7 +475,9 @@ class BackgroundEngine:
 
             # No modo Demo, espelha o saldo real da conta a cada ~5 min.
             if time.time() - self._last_wallet_sync > 300:
-                if self.engine.sync_wallet_from_demo(self.current_price) is not None:
+                if self.engine.sync_wallet_from_demo(
+                    self.current_price, prices=prices
+                ) is not None:
                     self._last_wallet_sync = time.time()
 
             # Atualiza preço nas posições abertas (inclusive de estratégias desativadas).

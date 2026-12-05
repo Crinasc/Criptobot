@@ -31,10 +31,16 @@ def _delete_and_sync(database: Database, strategy_id: str) -> None:
 def strategies(database: Database) -> None:
     """Gerenciamento de estratégias."""
     page_title("Estratégia")
-    if database.load_settings().execution_mode == "demo":
+    settings = database.load_settings()
+    if settings.execution_mode == "demo":
+        environment = (
+            "Binance Demo"
+            if settings.binance_environment == "demo"
+            else "Binance Testnet"
+        )
         st.caption(
-            "Modo Demo ativo: o motor envia ordens MARKET reais para a sua conta "
-            "Binance Demo (saldo de teste, sem dinheiro real)."
+            f"Modo {environment} ativo: o motor envia ordens MARKET para a conta "
+            "de teste (sem dinheiro real)."
         )
     else:
         st.caption("Modo simulado: as operações ficam apenas na carteira local do app.")

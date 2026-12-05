@@ -10,6 +10,7 @@ from cryptobot_lab.account_analytics import (
 )
 from cryptobot_lab.auto_sync import preferred_snapshot
 from cryptobot_lab.database import Database
+from cryptobot_lab.engine import remaining_entry_cost
 
 
 def format_pair(symbol: str) -> str:
@@ -56,7 +57,8 @@ def _trade_realized_pnl(
     entry_fee_share = 0.0
     if entry_qty_total > 0:
         entry_fee_share = entry_fee_total * min(1.0, trade.quantity / entry_qty_total)
-    return gross - trade.fee - entry_fee_share
+    exit_cost = float(trade.total_cost or trade.fee or 0.0)
+    return gross - exit_cost - entry_fee_share
 
 
 def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, float]]:
@@ -66,7 +68,9 @@ def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, f
     for trade in database.get_all_trades(limit=10000):
         if not trade.is_entry or trade.position_id <= 0:
             continue
-        fees[trade.position_id] = fees.get(trade.position_id, 0.0) + float(trade.fee)
+        fees[trade.position_id] = fees.get(trade.position_id, 0.0) + float(
+            trade.total_cost or trade.fee or 0.0
+        )
         quantities[trade.position_id] = (
             quantities.get(trade.position_id, 0.0) + float(trade.quantity)
         )
@@ -154,10 +158,26 @@ def load_transaction_rows(
             entry_value = trade.price
             current_or_exit = current_price
             if is_open and current_price:
+                total_entry_quantity = entry_quantities.get(
+                    trade.position_id, trade.quantity
+                )
+                open_fraction = (
+                    min(1.0, position.quantity / total_entry_quantity)
+                    if total_entry_quantity > 0
+                    else 1.0
+                )
+                open_quantity = trade.quantity * open_fraction
+                entry_cost_share = (
+                    entry_fees.get(trade.position_id, 0.0)
+                    * (trade.quantity / total_entry_quantity)
+                    * open_fraction
+                    if total_entry_quantity > 0
+                    else float(trade.total_cost or trade.fee or 0.0)
+                )
                 if pos_side == "short":
-                    pnl = (trade.price - current_price) * trade.quantity - trade.fee
+                    pnl = (trade.price - current_price) * open_quantity - entry_cost_share
                 else:
-                    pnl = (current_price - trade.price) * trade.quantity - trade.fee
+                    pnl = (current_price - trade.price) * open_quantity - entry_cost_share
             else:
                 pnl = 0.0
         else:
