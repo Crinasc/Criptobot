@@ -37,12 +37,13 @@ COMMON_SYMBOLS = (
 MAX_SYMBOLS_PER_ACCOUNT = 10
 
 
-def _configured_accounts(settings) -> list[str]:
+def validated_accounts(settings) -> list[str]:
     """Ambientes (demo/testnet) com Futures validado por um teste de conexão.
 
-    No Demo vale a chave do Demo (``binance_api_key``) ou uma chave Futures
-    explícita; no Testnet só valem as chaves Futures próprias. A validação
-    é uma só (``futures_connected`` + ``futures_last_checked_at``).
+    Versão única (antes havia uma cópia em ``auto_sync``): no Demo vale a
+    chave do Demo (``binance_api_key``) ou uma chave Futures explícita; no
+    Testnet só valem as chaves Futures próprias. A validação é uma só
+    (``futures_connected`` + ``futures_last_checked_at``).
     """
     accounts = []
     if (
@@ -205,7 +206,7 @@ def sync_binance_history(
     """
     settings = database.load_settings()
     accounts = (
-        environments if environments is not None else _configured_accounts(settings)
+        environments if environments is not None else validated_accounts(settings)
     )
     if not accounts:
         return {

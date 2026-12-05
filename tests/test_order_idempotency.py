@@ -17,6 +17,11 @@ from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine import ExecutionEngine
 from cryptobot_lab.futures_client import BinanceFuturesClient
 
+try:
+    from tests.conftest import FakeFuturesClient
+except ImportError:  # unittest discover -s tests
+    from conftest import FakeFuturesClient
+
 STEP = 0.00001
 
 
@@ -28,134 +33,6 @@ def _api_error(code: int, message: str) -> BinanceAPIException:
 
 
 # ==================== cliente Futures falso ====================
-class FakeFuturesClient:
-    """Conta USD-M Futures em memória, com injeção de falhas de envio."""
-
-    parse_order_fill = staticmethod(BinanceFuturesClient.parse_order_fill)
-
-    def __init__(self, price: float = 50000.0):
-        self.price = price
-        self.calls = []
-        self.client_order_ids = []
-        self.executed = {}  # clientOrderId -> ordem
-        self._next_order = 1
-        self._next_stop = 100
-        self.fail_stop = False
-        self.fail_next_place = False
-        self.execute_next_place = True
-        self.fail_reduce_only = False
-        self.next_status = None
-        self.binance_position_amt = 0.0
-        self.binance_mark_price = 50000.0
-        self.open_stops = []  # [{"algoId": int}]
-        self.cancel_failures_remaining = 0
-
-    def is_configured(self):
-        return True
-
-    def get_symbol_filters(self, symbol):
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "base_asset": "BTC",
-                "quote_asset": "USDT",
-                "status": "TRADING",
-                "step_size": 0.001,
-                "min_qty": 0.001,
-                "market_step_size": 0.001,
-                "market_min_qty": 0.001,
-                "tick_size": 0.1,
-                "min_notional": 5.0,
-            },
-        }
-
-    def ensure_account_configuration(self, symbol, leverage=1):
-        self.calls.append(("configure", symbol, leverage))
-        return {"success": True}
-
-    def cancel_algo_order(self, symbol, algo_id):
-        self.calls.append(("cancel_stop", symbol, str(algo_id)))
-        if self.cancel_failures_remaining > 0:
-            self.cancel_failures_remaining -= 1
-            return {"success": False, "message": "cancelamento recusado"}
-        self.open_stops = [
-            item for item in self.open_stops if str(item.get("algoId")) != str(algo_id)
-        ]
-        return {"success": True}
-
-    def get_order(self, symbol, order_id=None, client_order_id=None) -> dict:
-        order = self.executed.get(client_order_id)
-        if order is None and order_id is not None:
-            order = next(
-                (
-                    item
-                    for item in self.executed.values()
-                    if str(item.get("orderId")) == str(order_id)
-                ),
-                None,
-            )
-        if order is None:
-            return {
-                "success": False,
-                "not_found": True,
-                "message": "Ordem não encontrada na Binance Futures.",
-            }
-        return {"success": True, "order": dict(order)}
-
-    def get_position(self, symbol):
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "positionAmt": str(self.binance_position_amt),
-                "markPrice": str(self.binance_mark_price),
-            },
-        }
-
-    def get_open_algo_orders(self, symbol):
-        return {"success": True, "orders": list(self.open_stops)}
-
-    def place_market_order(
-        self, symbol, side, quantity, reduce_only=False, new_client_order_id=None
-    ):
-        self.calls.append(("market", side, quantity, reduce_only))
-        self.client_order_ids.append(new_client_order_id)
-        order_id = self._next_order
-        self._next_order += 1
-        status = self.next_status or "FILLED"
-        self.next_status = None
-        executed_qty = quantity if status in ("FILLED", "PARTIALLY_FILLED") else 0.0
-        order = {
-            "orderId": order_id,
-            "clientOrderId": new_client_order_id or f"fake-{order_id}",
-            "executedQty": f"{executed_qty:.8f}",
-            "avgPrice": f"{self.price:.8f}",
-            "cumQuote": f"{quantity * self.price:.8f}",
-            "fills": [{"commission": "0.5", "commissionAsset": "USDT"}],
-            "updateTime": 1_700_000_000_000,
-            "status": status,
-        }
-        if self.fail_next_place:
-            self.fail_next_place = False
-            if self.execute_next_place:
-                self.executed[new_client_order_id] = order
-            return {"success": False, "message": "timeout simulado"}
-        if reduce_only and self.fail_reduce_only:
-            return {"success": False, "message": "timeout simulado"}
-        self.executed[new_client_order_id] = order
-        return {"success": True, "order": order}
-
-    def place_stop_market(
-        self, symbol, side, stop_price, close_position=True, client_algo_id=None
-    ):
-        self.calls.append(("stop", side, stop_price, close_position))
-        if self.fail_stop:
-            return {"success": False, "message": "stop recusado"}
-        stop_id = self._next_stop
-        self._next_stop += 1
-        self.open_stops.append({"algoId": stop_id})
-        return {"success": True, "order": {"algoId": stop_id}}
 
 
 def _futures_settings():

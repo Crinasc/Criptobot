@@ -21,7 +21,11 @@ from cryptobot_lab.daily_loss import (
 )
 from cryptobot_lab.database import Database, Position, Settings, Trade
 from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.futures_client import BinanceFuturesClient
+
+try:
+    from tests.conftest import FakeFuturesClient
+except ImportError:  # unittest discover -s tests
+    from conftest import FakeFuturesClient
 
 
 class DailyLossFormulaTests(unittest.TestCase):
@@ -250,73 +254,6 @@ class DailyLossEngineTests(unittest.TestCase):
         settings = self.db.load_settings()
         self.assertEqual(settings.daily_loss_pct, 2.0)
         self.assertEqual(settings.daily_loss_profit_share_pct, 50.0)
-
-
-class FakeFuturesClient:
-    """Cliente Futures em memória (mínimo para testar a trava no motor)."""
-
-    parse_order_fill = staticmethod(BinanceFuturesClient.parse_order_fill)
-
-    def __init__(self, price: float = 50000.0):
-        self.price = price
-        self.calls = []
-        self._next_order = 1
-        self._next_stop = 100
-
-    def is_configured(self):
-        return True
-
-    def get_symbol_filters(self, symbol):
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "base_asset": "BTC",
-                "quote_asset": "USDT",
-                "status": "TRADING",
-                "step_size": 0.001,
-                "min_qty": 0.001,
-                "market_step_size": 0.001,
-                "market_min_qty": 0.001,
-                "tick_size": 0.1,
-                "min_notional": 5.0,
-            },
-        }
-
-    def ensure_account_configuration(self, symbol, leverage=1):
-        self.calls.append(("configure", symbol, leverage))
-        return {"success": True}
-
-    def place_market_order(self, symbol, side, quantity, reduce_only=False, new_client_order_id=None):
-        self.calls.append(("market", side, quantity, reduce_only, new_client_order_id))
-        order_id = self._next_order
-        self._next_order += 1
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        return {
-            "success": True,
-            "order": {
-                "orderId": order_id,
-                "clientOrderId": new_client_order_id or f"fake-{order_id}",
-                "executedQty": f"{quantity:.8f}",
-                "avgPrice": f"{self.price:.8f}",
-                "cumQuote": f"{quantity * self.price:.8f}",
-                "fills": [{"commission": "0.5", "commissionAsset": "USDT"}],
-                "updateTime": now_ms,
-                "status": "FILLED",
-            },
-        }
-
-    def place_stop_market(
-        self, symbol, side, stop_price, close_position=True, client_algo_id=None
-    ):
-        self.calls.append(("stop", side, stop_price, close_position))
-        stop_id = self._next_stop
-        self._next_stop += 1
-        return {"success": True, "order": {"algoId": stop_id}}
-
-    def cancel_algo_order(self, symbol, algo_id):
-        self.calls.append(("cancel_stop", symbol, str(algo_id)))
-        return {"success": True}
 
 
 class DailyLossFuturesTests(unittest.TestCase):

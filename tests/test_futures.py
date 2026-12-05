@@ -11,80 +11,10 @@ from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine import ExecutionEngine
 from cryptobot_lab.futures_client import BinanceFuturesClient, clear_filters_cache
 
-
-class FakeFuturesClient:
-    """Cliente Futures em memória para testar o motor sem rede."""
-
-    parse_order_fill = staticmethod(BinanceFuturesClient.parse_order_fill)
-
-    def __init__(self, price: float = 50000.0, fail_stop: bool = False):
-        self.price = price
-        self.fail_stop = fail_stop
-        self.calls = []
-        self.client_order_ids = []
-        self.stop_client_algo_ids = []
-        self._next_order = 1
-        self._next_stop = 100
-
-    def is_configured(self):
-        return True
-
-    def get_symbol_filters(self, symbol):
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "base_asset": "BTC",
-                "quote_asset": "USDT",
-                "status": "TRADING",
-                "step_size": 0.001,
-                "min_qty": 0.001,
-                "market_step_size": 0.001,
-                "market_min_qty": 0.001,
-                "tick_size": 0.1,
-                "min_notional": 5.0,
-            },
-        }
-
-    def ensure_account_configuration(self, symbol, leverage=1):
-        self.calls.append(("configure", symbol, leverage))
-        return {"success": True}
-
-    def place_market_order(
-        self, symbol, side, quantity, reduce_only=False, new_client_order_id=None
-    ):
-        self.calls.append(("market", side, quantity, reduce_only))
-        self.client_order_ids.append(new_client_order_id)
-        order_id = self._next_order
-        self._next_order += 1
-        return {
-            "success": True,
-            "order": {
-                "orderId": order_id,
-                "clientOrderId": new_client_order_id or f"fake-{order_id}",
-                "executedQty": f"{quantity:.8f}",
-                "avgPrice": f"{self.price:.8f}",
-                "cumQuote": f"{quantity * self.price:.8f}",
-                "fills": [{"commission": "0.5", "commissionAsset": "USDT"}],
-                "updateTime": 1_700_000_000_000,
-                "status": "FILLED",
-            },
-        }
-
-    def place_stop_market(
-        self, symbol, side, stop_price, close_position=True, client_algo_id=None
-    ):
-        self.calls.append(("stop", side, stop_price, close_position))
-        self.stop_client_algo_ids.append(client_algo_id)
-        if self.fail_stop:
-            return {"success": False, "message": "stop recusado"}
-        stop_id = self._next_stop
-        self._next_stop += 1
-        return {"success": True, "order": {"algoId": stop_id}}
-
-    def cancel_algo_order(self, symbol, algo_id):
-        self.calls.append(("cancel_stop", symbol, str(algo_id)))
-        return {"success": True}
+try:
+    from tests.conftest import FakeFuturesClient
+except ImportError:  # unittest discover -s tests
+    from conftest import FakeFuturesClient
 
 
 class FuturesEngineTests(unittest.TestCase):

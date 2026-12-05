@@ -14,114 +14,11 @@ from pathlib import Path
 
 from cryptobot_lab.database import Database, Position, Settings
 from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.futures_client import BinanceFuturesClient
 
-
-class FakeFuturesClient:
-    """Conta USD-M Futures em memória, com perda de resposta no stop."""
-
-    parse_order_fill = staticmethod(BinanceFuturesClient.parse_order_fill)
-
-    def __init__(self, price: float = 50000.0):
-        self.price = price
-        self.calls = []
-        self.stop_client_algo_ids = []
-        self.open_stops = []  # [{"algoId", "triggerPrice", "clientAlgoId"}]
-        self.lose_first_stop_response = False
-        self.fail_first_stop = False
-        self._next_order = 1
-        self._next_stop = 100
-
-    def is_configured(self):
-        return True
-
-    def get_symbol_filters(self, symbol):
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "base_asset": "BTC",
-                "quote_asset": "USDT",
-                "status": "TRADING",
-                "step_size": 0.001,
-                "min_qty": 0.001,
-                "market_step_size": 0.001,
-                "market_min_qty": 0.001,
-                "tick_size": 0.1,
-                "min_notional": 5.0,
-            },
-        }
-
-    def ensure_account_configuration(self, symbol, leverage=1):
-        return {"success": True}
-
-    def get_free_balance(self, asset: str = "USDT"):
-        return {"success": True, "data": {"free": 10000.0, "total": 10000.0}}
-
-    def get_position(self, symbol):
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "positionAmt": "0",
-                "entryPrice": "0",
-                "markPrice": str(self.price),
-                "updateTime": 1_700_000_000_000,
-            },
-        }
-
-    def get_open_algo_orders(self, symbol):
-        return {"success": True, "orders": list(self.open_stops)}
-
-    def cancel_algo_order(self, symbol, algo_id):
-        self.calls.append(("cancel_stop", symbol, str(algo_id)))
-        self.open_stops = [
-            item for item in self.open_stops if str(item.get("algoId")) != str(algo_id)
-        ]
-        return {"success": True}
-
-    def place_market_order(
-        self, symbol, side, quantity, reduce_only=False, new_client_order_id=None
-    ):
-        self.calls.append(("market", side, quantity, reduce_only))
-        order_id = self._next_order
-        self._next_order += 1
-        return {
-            "success": True,
-            "order": {
-                "orderId": order_id,
-                "clientOrderId": new_client_order_id or f"fake-{order_id}",
-                "executedQty": f"{quantity:.8f}",
-                "avgPrice": f"{self.price:.8f}",
-                "cumQuote": f"{quantity * self.price:.8f}",
-                "fills": [{"commission": "0.5", "commissionAsset": "USDT"}],
-                "updateTime": 1_700_000_000_000,
-                "status": "FILLED",
-            },
-        }
-
-    def place_stop_market(
-        self, symbol, side, stop_price, close_position=True, client_algo_id=None
-    ):
-        self.calls.append(("stop", side, stop_price, close_position))
-        self.stop_client_algo_ids.append(client_algo_id)
-        if self.fail_first_stop:
-            self.fail_first_stop = False
-            return {"success": False, "message": "stop recusado"}
-        stop_id = self._next_stop
-        self._next_stop += 1
-        self.open_stops.append(
-            {
-                "algoId": stop_id,
-                "triggerPrice": stop_price,
-                "clientAlgoId": client_algo_id,
-            }
-        )
-        if self.lose_first_stop_response:
-            self.lose_first_stop_response = False
-            # O stop FOI criado na Binance, mas a resposta se perdeu.
-            return {"success": False, "message": "timeout simulado"}
-        return {"success": True, "order": {"algoId": stop_id}}
+try:
+    from tests.conftest import FakeFuturesClient
+except ImportError:  # unittest discover -s tests
+    from conftest import FakeFuturesClient
 
 
 def _futures_settings():
