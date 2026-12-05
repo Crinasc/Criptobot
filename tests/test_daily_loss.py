@@ -432,13 +432,12 @@ class TestConfigurationTests(unittest.TestCase):
     def test_settings_defaults_and_test_configuration(self):
         settings = self.db.load_settings()
         # Defaults seguros de uma instalação nova: nada é enviado à Binance
-        # sem configuração explícita (simulado + Spot).
+        # sem configuração explícita (simulado + Futures).
         self.assertEqual(settings.execution_mode, "simulated")
-        self.assertEqual(settings.execution_product, "spot")
+        self.assertEqual(settings.execution_product, "usdm_futures")
         self.assertEqual(settings.binance_environment, "demo")
         # A configuração do teste (Futures Demo) é aplicável pelos setters
         # existentes e persiste.
-        self.db.set_execution_product("usdm_futures")
         self.db.set_execution_mode("demo")
         applied = self.db.load_settings()
         self.assertEqual(applied.execution_product, "usdm_futures")

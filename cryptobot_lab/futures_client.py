@@ -1,8 +1,8 @@
 """Cliente para Binance USD-M Futures Demo (demo-fapi.binance.com).
 
-O Spot do projeto é long-only. Este cliente existe para a estratégia de
-tendência operar comprado e vendido no Futures Demo, com stop de proteção
-enviado à corretora como ordem condicional STOP_MARKET.
+O robô opera só no Futures: a estratégia de tendência opera comprado e
+vendido no Futures Demo, com stop de proteção enviado à corretora como
+ordem condicional STOP_MARKET.
 """
 
 import time
@@ -11,15 +11,19 @@ from typing import Any, Callable
 from binance.client import Client
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 
-from cryptobot_lab.binance_client import RECV_WINDOW_MS, TIME_SYNC_INTERVAL_S
 from cryptobot_lab.database import Settings
+
+
+# A Binance aceita no máximo 60000 ms para tolerar oscilações do relógio local.
+RECV_WINDOW_MS = 60000
+TIME_SYNC_INTERVAL_S = 60
 
 
 class BinanceFuturesClient:
     """Acesso assinado ao USD-M Futures.
 
-    No Demo (``binance_environment == "demo"``) a mesma chave do Spot Demo vale
-    para o Futures. No Testnet são ambientes distintos e as chaves Futures vêm
+    No Demo (``binance_environment == "demo"``) a chave do Demo vale para
+    o Futures. No Testnet são ambientes distintos e as chaves Futures vêm
     de ``settings.futures_api_key`` / ``settings.futures_api_secret``.
     """
 
@@ -153,18 +157,193 @@ class BinanceFuturesClient:
         except Exception as exc:
             return self._error_result(exc, "consultar saldo")
 
+    def get_account_overview(self) -> dict[str, Any]:
+        """Patrimônio da conta Futures, já em USDT.
+
+        Usa ``futures_account`` (saldo da carteira + resultado aberto) e
+        ``futures_position_information`` (posições abertas). Retorna
+        ``total_usdt`` (patrimônio = carteira + P&L aberto),
+        ``available_usdt`` (livre para novas ordens), ``cash_usdt``
+        (igual ao livre, em USDT), ``invested_usdt`` (margem em uso),
+        ``unrealized_profit_usdt`` e a lista ``positions`` (lado,
+        quantidade, preço de entrada e de marcação por símbolo).
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        try:
+            account = self._signed_request(self.client.futures_account)
+        except Exception as exc:
+            return self._error_result(exc, "consultar saldo da conta Futures")
+        try:
+            total_wallet = float(account.get("totalWalletBalance", 0.0) or 0.0)
+            unrealized = float(account.get("totalUnrealizedProfit", 0.0) or 0.0)
+            total_margin = float(account.get("totalMarginBalance", 0.0) or 0.0)
+            available = float(account.get("availableBalance", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return {"success": False, "message": "Resposta inesperada da Binance Futures."}
+        if total_margin <= 0:
+            # Sem totalMarginBalance na resposta, usa carteira + P&L aberto.
+            total_margin = total_wallet + unrealized
+        invested = max(0.0, total_margin - available)
+
+        positions: list[dict[str, Any]] = []
+        try:
+            raw_positions = self._signed_request(
+                self.client.futures_position_information
+            )
+        except Exception:
+            raw_positions = []
+        if isinstance(raw_positions, list):
+            for item in raw_positions:
+                try:
+                    amount = float(item.get("positionAmt", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if amount == 0:
+                    continue
+                try:
+                    entry = float(item.get("entryPrice", 0) or 0)
+                    mark = float(item.get("markPrice", 0) or 0)
+                    position_unrealized = float(
+                        item.get("unRealizedProfit", 0) or 0
+                    )
+                    margin = float(item.get("initialMargin", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                positions.append(
+                    {
+                        "symbol": str(item.get("symbol", "")).upper(),
+                        "side": "long" if amount > 0 else "short",
+                        "quantity": abs(amount),
+                        "entry_price": entry,
+                        "mark_price": mark,
+                        "unrealized_profit": position_unrealized,
+                        "margin": margin,
+                    }
+                )
+
+        return {
+            "success": True,
+            "data": {
+                "balances": {
+                    "USDT": {
+                        "free": available,
+                        "locked": invested,
+                        "total": total_margin,
+                        "price_usdt": 1.0,
+                        "value_usdt": total_margin,
+                    }
+                },
+                "total_usdt": round(total_margin, 8),
+                "available_usdt": round(available, 8),
+                "cash_usdt": round(available, 8),
+                "invested_usdt": round(invested, 8),
+                "unrealized_profit_usdt": round(unrealized, 8),
+                "positions": positions,
+                "open_positions": len(positions),
+            },
+        }
+
+    def get_account_commission(self, symbol: str = "BTCUSDT") -> dict[str, Any]:
+        """Consulta a taxa de comissão Futures da conta para um símbolo.
+
+        O Futures não tem desconto BNB neste endpoint: os campos de
+        desconto voltam zerados. Ordens a mercado são taker, então
+        ``buyer_commission``/``seller_commission`` usam a taxa taker.
+        """
+        if not self.is_configured():
+            return {"success": False, "message": "Chaves da API Futures não configuradas."}
+        try:
+            result = self._signed_request(
+                self.client.futures_commission_rate, symbol=symbol
+            )
+            maker = float(result.get("makerCommissionRate", "0") or 0)
+            taker = float(result.get("takerCommissionRate", "0") or 0)
+            return {
+                "success": True,
+                "data": {
+                    "symbol": symbol,
+                    "maker_commission": maker,
+                    "taker_commission": taker,
+                    "buyer_commission": taker,
+                    "seller_commission": taker,
+                    "discount_enabled_account": False,
+                    "discount_enabled_symbol": False,
+                    "discount_asset": "",
+                    "discount_rate": 0.0,
+                },
+            }
+        except Exception as exc:
+            return self._error_result(exc, "consultar comissão Futures")
+
+    def get_book_ticker(self, symbol: str = "BTCUSDT") -> dict[str, Any]:
+        """Consulta melhor bid/ask do livro de ofertas Futures (spread)."""
+        try:
+            result = self.client.futures_orderbook_ticker(symbol=symbol)
+            bid_price = float(result["bidPrice"])
+            ask_price = float(result["askPrice"])
+            spread = ask_price - bid_price
+            spread_pct = (spread / bid_price) * 100 if bid_price > 0 else 0.0
+            mid_price = (bid_price + ask_price) / 2
+            return {
+                "success": True,
+                "data": {
+                    "symbol": symbol,
+                    "bid_price": bid_price,
+                    "bid_qty": float(result["bidQty"]),
+                    "ask_price": ask_price,
+                    "ask_qty": float(result["askQty"]),
+                    "spread": spread,
+                    "spread_pct": spread_pct,
+                    "mid_price": mid_price,
+                },
+            }
+        except Exception as exc:
+            return self._error_result(exc, "consultar book ticker Futures")
+
+    def get_depth(self, symbol: str = "BTCUSDT", limit: int = 100) -> dict[str, Any]:
+        """Consulta profundidade do livro Futures para estimar slippage."""
+        try:
+            result = self.client.futures_order_book(symbol=symbol, limit=limit)
+            bids = [(float(price), float(qty)) for price, qty in result.get("bids", [])]
+            asks = [(float(price), float(qty)) for price, qty in result.get("asks", [])]
+
+            # Acumula quantidade até atingir volume alvo (para estimar preço médio de execução)
+            def estimate_avg_price(levels: list[tuple[float, float]], target_qty: float) -> float | None:
+                remaining = target_qty
+                total_cost = 0.0
+                total_qty = 0.0
+                for price, qty in levels:
+                    take = min(qty, remaining)
+                    total_cost += take * price
+                    total_qty += take
+                    remaining -= take
+                    if remaining <= 0:
+                        break
+                return total_cost / total_qty if total_qty > 0 else None
+
+            return {
+                "success": True,
+                "data": {
+                    "symbol": symbol,
+                    "bids": bids,
+                    "asks": asks,
+                    "estimate_avg_price": estimate_avg_price,
+                },
+            }
+        except Exception as exc:
+            return self._error_result(exc, "consultar profundidade Futures")
+
     def get_trade_history(self, symbol: str, limit: int = 1000) -> dict[str, Any]:
         """Consulta os fills da conta Futures e agrupa por ordem.
 
-        Segue o mesmo formato normalizado de ``BinanceClient.get_trade_history``
-        (Spot) para que ``history_sync`` trate os dois produtos da mesma forma:
-        cada item tem ``order_id``, ``symbol``, ``side`` (``"buy"``/``"sell"``),
+        Cada item tem ``order_id``, ``symbol``, ``side`` (``"buy"``/``"sell"``),
         ``quantity``, ``price`` (médio ponderado), ``quote_qty``, ``fee_quote``
         (comissão em USDT, quando convertível), ``time``, ``is_maker`` e
         ``position_side`` (``"LONG"``/``"SHORT"``/``"BOTH"``/``""``).
 
         A comissão só entra em ``fee_quote`` quando está em USDT ou no ativo
-        base (convertida pelo preço do fill, como no Spot). Comissão em outro
+        base (convertida pelo preço do fill). Comissão em outro
         ativo não é convertida — o valor bruto vai em ``commission`` /
         ``commission_asset`` para o chamador registrar sem inventar conversão.
         """

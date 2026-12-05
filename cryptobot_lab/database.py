@@ -1,4 +1,4 @@
-"""Persistência SQLite local para configurações da integração Binance Spot Demo."""
+"""Persistência SQLite local para configurações da integração Binance USD-M Futures Demo."""
 
 import json
 import sqlite3
@@ -16,6 +16,10 @@ class Settings:
     binance_connected: bool = False
     binance_last_checked_at: str = ""
     binance_environment: str = "demo"
+    # Legado do Spot (sem uso desde a remoção do Spot): as chaves Testnet
+    # Spot não servem para o Futures Testnet, que tem chaves próprias
+    # (futures_api_key/secret). Os campos ficam no banco para não quebrar
+    # bancos antigos, mas nada mais os lê ou escreve.
     binance_testnet_api_key: str = ""
     binance_testnet_api_secret: str = ""
     binance_testnet_connected: bool = False
@@ -27,7 +31,7 @@ class Settings:
     bot_enabled: bool = False
     binance_can_trade: bool = False
     binance_testnet_can_trade: bool = False
-    execution_product: str = "spot"
+    execution_product: str = "usdm_futures"
     futures_api_key: str = ""
     futures_api_secret: str = ""
     futures_connected: bool = False
@@ -42,7 +46,7 @@ class Settings:
     def effective_futures_api_key(self) -> str:
         """Chave usada no Futures.
 
-        No Demo a chave é única para Spot e Futures; no Testnet o Futures tem
+        No Demo a chave do Demo vale para o Futures; no Testnet o Futures tem
         ambiente e chaves próprios. Uma chave Futures explícita tem prioridade.
         """
         explicit = self.futures_api_key.strip()
@@ -76,7 +80,7 @@ class Settings:
             raise ValueError("Permissão de negociação Futures inválida.")
         if self.binance_environment not in ("demo", "testnet"):
             raise ValueError("Ambiente da Binance inválido.")
-        if self.execution_product not in ("spot", "usdm_futures"):
+        if self.execution_product not in ("usdm_futures",):
             raise ValueError("Produto de execução inválido.")
         api_key = self.binance_api_key.strip()
         api_secret = self.binance_api_secret.strip()
@@ -265,7 +269,7 @@ class Database:
                     binance_testnet_last_checked_at TEXT NOT NULL DEFAULT '',
                     execution_mode TEXT NOT NULL DEFAULT 'simulated',
                     bot_enabled INTEGER NOT NULL DEFAULT 0,
-                    execution_product TEXT NOT NULL DEFAULT 'spot',
+                    execution_product TEXT NOT NULL DEFAULT 'usdm_futures',
                     futures_api_key TEXT NOT NULL DEFAULT '',
                     futures_api_secret TEXT NOT NULL DEFAULT '',
                     futures_connected INTEGER NOT NULL DEFAULT 0,
@@ -293,7 +297,7 @@ class Database:
                 "bot_enabled": "INTEGER NOT NULL DEFAULT 0",
                 "strategies_seeded": "INTEGER NOT NULL DEFAULT 0",
                 "trend_trail_seeded": "INTEGER NOT NULL DEFAULT 0",
-                "execution_product": "TEXT NOT NULL DEFAULT 'spot'",
+                "execution_product": "TEXT NOT NULL DEFAULT 'usdm_futures'",
                 "futures_api_key": "TEXT NOT NULL DEFAULT ''",
                 "futures_api_secret": "TEXT NOT NULL DEFAULT ''",
                 "futures_connected": "INTEGER NOT NULL DEFAULT 0",
@@ -305,6 +309,29 @@ class Database:
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
                     connection.execute(f"ALTER TABLE settings ADD COLUMN {column_name} {column_def}")
+
+            # Migração da remoção do Spot: bancos antigos guardam
+            # execution_product='spot'. Sem isso, load_settings() rejeitaria
+            # o banco e o app não abriria. Só muda o produto configurado:
+            # NÃO converte posições — uma posição Spot aberta precisa ser
+            # fechada na Binance antes de atualizar o app.
+            if "execution_product" in {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(settings)"
+                ).fetchall()
+            }:
+                migrated = connection.execute(
+                    "UPDATE settings SET execution_product = 'usdm_futures' "
+                    "WHERE execution_product = 'spot'"
+                )
+                if migrated.rowcount:
+                    self._event(
+                        connection,
+                        "Sistema",
+                        "Produto de execução migrado de Spot para USD-M Futures "
+                        "(remoção do Spot).",
+                    )
 
             # A linha de settings precisa existir antes do seed das estratégias.
             connection.execute(
@@ -568,7 +595,7 @@ class Database:
             binance_testnet_last_checked_at=row["binance_testnet_last_checked_at"] if "binance_testnet_last_checked_at" in keys else "",
             execution_mode=row["execution_mode"] if "execution_mode" in keys else "simulated",
             bot_enabled=bool(row["bot_enabled"]) if "bot_enabled" in keys else False,
-            execution_product=row["execution_product"] if "execution_product" in keys else "spot",
+            execution_product=row["execution_product"] if "execution_product" in keys else "usdm_futures",
             futures_api_key=row["futures_api_key"] if "futures_api_key" in keys else "",
             futures_api_secret=row["futures_api_secret"] if "futures_api_secret" in keys else "",
             futures_connected=bool(row["futures_connected"]) if "futures_connected" in keys else False,
@@ -672,15 +699,11 @@ class Database:
                     float(settings.daily_loss_profit_share_pct),
                 ),
             )
-            if settings.execution_product == "usdm_futures":
+            if settings.binance_environment == "demo":
                 product_name = "Binance Futures Demo"
-                connected = settings.futures_connected
-            elif settings.binance_environment == "demo":
-                product_name = "Binance Demo"
-                connected = settings.binance_connected
             else:
-                product_name = "Binance Testnet"
-                connected = settings.binance_testnet_connected
+                product_name = "Binance Futures Testnet"
+            connected = settings.futures_connected
             status_text = "conectada" if connected else "desconectada"
             self._event(
                 connection,
@@ -694,7 +717,7 @@ class Database:
             raise ValueError("Modo de execução inválido.")
         with self.connection() as connection:
             current = connection.execute(
-                "SELECT execution_mode, binance_environment, execution_product "
+                "SELECT execution_mode, binance_environment "
                 "FROM settings WHERE id = 1"
             ).fetchone()
             if current is None:
@@ -716,12 +739,8 @@ class Database:
             )
             environment_label = (
                 "Binance Futures Demo"
-                if current["execution_product"] == "usdm_futures"
-                else (
-                    "Binance Demo"
-                    if current["binance_environment"] == "demo"
-                    else "Binance Testnet"
-                )
+                if current["binance_environment"] == "demo"
+                else "Binance Futures Testnet"
             )
             label = (
                 f"{environment_label} (ordens de teste)"
@@ -729,40 +748,6 @@ class Database:
                 else "carteira simulada local"
             )
             self._event(connection, "Configurações", f"Modo de execução alterado para {label}.")
-
-    def set_execution_product(self, product: str) -> None:
-        """Define se as ordens vão para Spot ou USD-M Futures."""
-        if product not in ("spot", "usdm_futures"):
-            raise ValueError("Produto de execução inválido.")
-        with self.connection() as connection:
-            current = connection.execute(
-                "SELECT execution_product FROM settings WHERE id = 1"
-            ).fetchone()
-            if current is None:
-                raise RuntimeError("As configurações locais não foram inicializadas.")
-            if current["execution_product"] != product:
-                open_position = connection.execute(
-                    "SELECT 1 FROM positions WHERE status = 'open' LIMIT 1"
-                ).fetchone()
-                bot_enabled = connection.execute(
-                    "SELECT bot_enabled FROM settings WHERE id = 1"
-                ).fetchone()
-                if open_position or (bot_enabled and bot_enabled["bot_enabled"]):
-                    raise ValueError(
-                        "Desative o robô e feche as posições antes de trocar o produto de execução."
-                    )
-            connection.execute(
-                "UPDATE settings SET execution_product = ? WHERE id = 1",
-                (product,),
-            )
-            label = (
-                "Binance Futures Demo"
-                if product == "usdm_futures"
-                else "Binance Spot (ambiente de teste ativo)"
-            )
-            self._event(
-                connection, "Configurações", f"Produto de execução alterado para {label}."
-            )
 
     def set_bot_enabled(self, enabled: bool) -> None:
         """Liga/desliga o robô mestre."""

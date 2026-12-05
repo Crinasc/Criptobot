@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 
 from cryptobot_lab.auto_sync import (
-    ACCOUNTS_STAMP_KEY,
+    FUTURES_ACCOUNTS_STAMP_KEY,
     HISTORY_STAMP_KEY,
     cache_age_seconds,
     load_sync_cache,
@@ -54,7 +54,7 @@ def transactions(database: Database) -> None:
             st.caption(
                 f"Contas conectadas: {', '.join(accounts)} · "
                 f"Ordens: {_last_sync_label(database, HISTORY_STAMP_KEY)} · "
-                f"Saldo: {_last_sync_label(database, ACCOUNTS_STAMP_KEY)}"
+                f"Saldo: {_last_sync_label(database, FUTURES_ACCOUNTS_STAMP_KEY)}"
                 f"{age_label} · atualização automática"
             )
         else:

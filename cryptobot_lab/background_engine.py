@@ -59,7 +59,6 @@ class BackgroundEngine:
         # Cliente Binance para dados de mercado (público, não precisa de API key)
         self.market_client = None
         self._market_environment = settings.binance_environment
-        self._market_product = settings.execution_product
         self._init_market_client()
 
         # Engine de execução
@@ -86,8 +85,6 @@ class BackgroundEngine:
         self._missing_stop_warned: set[int] = set()
         # Estratégias do banco sem código correspondente (avisar só uma vez).
         self._unknown_strategies_warned: set[str] = set()
-        # Última vez que a carteira local foi espelhada da conta Demo.
-        self._last_wallet_sync = 0.0
 
         # Lock para thread safety
         self._lock = threading.RLock()
@@ -102,11 +99,10 @@ class BackgroundEngine:
         self._reconcile_on_startup()
 
     def _reconcile_on_startup(self) -> None:
-        """Reconciliação com a Binance na inicialização (NF2).
+        """Reconciliação com a Binance Futures na inicialização (NF2).
 
-        Futures: fecha localmente posições que a Binance não tem mais e
-        importa posições externas; Spot: importa saldo manual e alerta
-        divergências. Nunca envia ordens e nunca impede a subida do
+        Fecha localmente posições que a Binance não tem mais e importa
+        posições externas. Nunca envia ordens e nunca impede a subida do
         motor: qualquer falha só vira log. O resumo (fechamentos,
         importações, stops atualizados, alertas de saldo) é registrado no
         log; cada correção também fica em app_events.
@@ -118,10 +114,7 @@ class BackgroundEngine:
         if settings.execution_mode != "demo":
             return
         try:
-            if settings.execution_product == "usdm_futures":
-                summary = self.engine.reconcile_futures_positions()
-            else:
-                summary = self.engine.reconcile_spot_startup()
+            summary = self.engine.reconcile_futures_positions()
             self._log_reconcile_summary(summary, "inicial")
         except Exception:
             self.logger.exception(
@@ -168,16 +161,18 @@ class BackgroundEngine:
             settings = self.settings
             if settings.execution_mode != "demo":
                 return
-            if settings.execution_product == "usdm_futures":
-                summary = self.engine.reconcile_futures_positions()
-            else:
-                summary = self.engine.reconcile_spot_startup()
+            summary = self.engine.reconcile_futures_positions()
             self._log_reconcile_summary(summary, "periódica")
         except Exception:
             self.logger.exception("Falha na reconciliação periódica.")
 
     def _cost_calculator_for_symbol(self, symbol: str) -> CostCalculator | None:
-        """Estima custos simulados com comissão e livro atuais, quando conectados."""
+        """Estima custos simulados com comissão e livro Futures atuais.
+
+        Usa o cliente Futures: no Demo vale a chave do Demo validada; no
+        Testnet, as chaves Futures próprias validadas. Sem conta validada,
+        volta None e a operação simulada é calculada sem custos estimados.
+        """
         try:
             settings = self.db.load_settings()
             if settings.binance_environment == "demo":
@@ -189,17 +184,17 @@ class BackgroundEngine:
                 )
             else:
                 validated = (
-                    settings.binance_testnet_connected
-                    and settings.binance_testnet_api_key
-                    and settings.binance_testnet_api_secret
-                    and settings.binance_testnet_last_checked_at
+                    settings.futures_connected
+                    and settings.futures_api_key
+                    and settings.futures_api_secret
+                    and settings.futures_last_checked_at
                 )
             if not validated:
                 return None
 
-            from cryptobot_lab.binance_client import BinanceClient
+            from cryptobot_lab.futures_client import BinanceFuturesClient
 
-            client = BinanceClient(settings, timeout=5)
+            client = BinanceFuturesClient(settings, timeout=5)
             commission_result = client.get_account_commission(symbol)
             book_result = client.get_book_ticker(symbol)
             if not commission_result.get("success") or not book_result.get("success"):
@@ -255,7 +250,7 @@ class BackgroundEngine:
             return None
 
     def _init_market_client(self):
-        """Inicializa cliente público no ambiente ativo (Spot ou Futures)."""
+        """Inicializa cliente público no ambiente ativo (USD-M Futures)."""
         try:
             # Cliente sem autenticação para dados públicos
             from binance.client import Client
@@ -272,7 +267,6 @@ class BackgroundEngine:
                 **environment_kwargs,
             )
             self._market_environment = self.settings.binance_environment
-            self._market_product = self.settings.execution_product
             # python-binance usa requests internamente; garantimos timeout padrão.
             if hasattr(self.market_client, "session"):
                 self.market_client.session.request = self._wrap_requests_timeout(
@@ -283,19 +277,13 @@ class BackgroundEngine:
             self.market_client = None
 
     def _fetch_klines(self, symbol: str, timeframe: str, limit: int):
-        """Busca candles no mercado ativo (Spot ou USD-M Futures)."""
-        if self._market_product == "usdm_futures":
-            return self.market_client.futures_klines(
-                symbol=symbol, interval=timeframe, limit=limit
-            )
-        return self.market_client.get_klines(
+        """Busca candles no USD-M Futures."""
+        return self.market_client.futures_klines(
             symbol=symbol, interval=timeframe, limit=limit
         )
 
     def _fetch_ticker(self, symbol: str):
-        if self._market_product == "usdm_futures":
-            return self.market_client.futures_symbol_ticker(symbol=symbol)
-        return self.market_client.get_symbol_ticker(symbol=symbol)
+        return self.market_client.futures_symbol_ticker(symbol=symbol)
 
     @staticmethod
     def _wrap_requests_timeout(original, timeout: int):
@@ -321,7 +309,6 @@ class BackgroundEngine:
                 bot_enabled = settings.bot_enabled
                 if (
                     settings.binance_environment != self._market_environment
-                    or settings.execution_product != self._market_product
                 ):
                     self.settings = settings
                     self._init_market_client()
@@ -602,13 +589,6 @@ class BackgroundEngine:
             self.current_prices.update(prices)
             self.current_price = prices.get("BTCUSDT") or next(iter(prices.values()))
             self.last_price_update = time.time()
-
-            # No modo Demo, espelha o saldo real da conta a cada ~5 min.
-            if time.time() - self._last_wallet_sync > 300:
-                if self.engine.sync_wallet_from_demo(
-                    self.current_price, prices=prices
-                ) is not None:
-                    self._last_wallet_sync = time.time()
 
             # Atualiza preço nas posições abertas (inclusive de estratégias desativadas).
             for position in self._open_positions():

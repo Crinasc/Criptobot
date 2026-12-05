@@ -1,4 +1,4 @@
-"""Página Configurações - Gerenciamento de API Keys."""
+"""Página Configurações - Gerenciamento de API Keys (só USD-M Futures)."""
 
 import logging
 from dataclasses import replace
@@ -7,61 +7,24 @@ from datetime import datetime
 import streamlit as st
 
 from cryptobot_lab.app_restart import request_restart
-from cryptobot_lab.binance_client import BinanceClient
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine_manager import restart_engine, running_engine
 from cryptobot_lab.futures_client import BinanceFuturesClient
 from cryptobot_lab.theme import kv_card, page_title, section_header, theme_options_block
 
 
-def _environment_url(environment: str) -> tuple[str, str]:
-    if environment == "demo":
-        return (
-            "Binance Spot Demo",
-            "https://demo.binance.com/pt-BR/my/settings/api-management",
+def _show_connection_error_hints(result: dict) -> None:
+    """Dicas conforme o código de erro da Binance, sem expor a chave."""
+    code = result.get("error_code")
+    if code == -2015:
+        st.warning(
+            "Chave inválida, bloqueada por IP ou criada fora do ambiente selecionado. "
+            "Confira as permissões de leitura."
         )
-    return (
-        "Binance Testnet",
-        "https://testnet.binance.vision/pt-BR/my/settings/api-management",
-    )
-
-
-def _help_card(environment: str) -> None:
-    environment_label, url = _environment_url(environment)
-    st.markdown(
-        f"""
-        <div class="bn-card">
-            <div class="bn-card-head">
-                <div>
-                    <div class="bn-card-title">Como obter suas chaves</div>
-                    <div class="bn-card-sub">{environment_label}</div>
-                </div>
-                <span class="bn-tag">Passo a passo</span>
-            </div>
-            <div class="bn-kv">
-                <span class="bn-kv-label">1. Acesse</span>
-                <span class="bn-kv-value"><a href="{url}" target="_blank" rel="noopener">Gerenciar API</a></span>
-            </div>
-            <div class="bn-kv">
-                <span class="bn-kv-label">2. Crie a chave</span>
-                <span class="bn-kv-value">Tipo HMAC</span>
-            </div>
-            <div class="bn-kv">
-                <span class="bn-kv-label">3. Permissões</span>
-                <span class="bn-kv-value">Leitura + Spot</span>
-            </div>
-            <div class="bn-kv">
-                <span class="bn-kv-label">4. Restrição de IP</span>
-                <span class="bn-kv-value">Opcional</span>
-            </div>
-            <div class="bn-side-foot">
-                A Secret Key é exibida apenas uma vez. Guarde com segurança
-                e nunca compartilhe suas credenciais.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    elif code == -1022:
+        st.warning("API Secret incorreta. Copie novamente a chave HMAC.")
+    elif code == -1021:
+        st.warning("Relógio do sistema dessincronizado com a Binance. Sincronize o horário e tente de novo.")
 
 
 def _futures_settings(
@@ -95,7 +58,7 @@ def _futures_settings(
     with detail_col:
         if is_demo:
             st.caption(
-                "No Demo a mesma chave atende Spot e Futures. As permissões ficam na "
+                "No Demo a chave do Demo atende o Futures. As permissões ficam na "
                 "própria chave. Ela fica no SQLite local e não é enviada ao GitHub."
             )
         else:
@@ -105,6 +68,29 @@ def _futures_settings(
             )
         if settings_obj.futures_last_checked_at:
             st.caption(f"Última verificação: {settings_obj.futures_last_checked_at}")
+
+    environment_options = {
+        "demo": "Binance Futures Demo (demo.binance.com)",
+        "testnet": "Binance Futures Testnet (testnet.binancefuture.com)",
+    }
+    selected_environment = st.radio(
+        "Ambiente",
+        options=list(environment_options.keys()),
+        format_func=lambda environment: environment_options[environment],
+        horizontal=True,
+        index=0 if settings_obj.binance_environment == "demo" else 1,
+        disabled=execution_context_locked,
+    )
+    if selected_environment != settings_obj.binance_environment:
+        try:
+            database.save_settings(
+                replace(settings_obj, binance_environment=selected_environment)
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.pop("dashboard_data", None)
+            st.rerun()
 
     section_header(
         "Modo de execução Futures",
@@ -166,12 +152,12 @@ def _futures_settings(
     with form_col:
         with st.form("futures_api_keys"):
             st.subheader(
-                "Chaves API — Binance Demo (Spot + Futures)"
+                "Chaves API — Binance Demo"
                 if shared_demo_key
                 else "Chaves API — Binance Futures Testnet"
             )
             st.caption(
-                "Use a mesma chave do Spot Demo e habilite a permissão Futures "
+                "Use a chave do Demo e habilite a permissão Futures "
                 "nela. Não é preciso criar uma segunda chave."
                 if shared_demo_key
                 else "Crie a chave em testnet.binancefuture.com. Permissões: "
@@ -200,9 +186,7 @@ def _futures_settings(
                 disabled=execution_context_locked,
             )
             submitted = st.form_submit_button(
-                "Salvar e testar Spot + Futures"
-                if shared_demo_key
-                else "Salvar e testar Futures",
+                "Salvar e testar Futures",
                 type="primary",
                 use_container_width=True,
                 disabled=execution_context_locked,
@@ -214,11 +198,11 @@ def _futures_settings(
             help_steps = (
                 ("1. Acesse", '<a href="https://demo.binance.com/en/futures" target="_blank" rel="noopener">Futures Demo</a>'),
                 ("2. Menu da conta", "API Management"),
-                ("3. Edite a chave", "A mesma usada no Spot"),
+                ("3. Edite a chave", "A mesma chave do Demo"),
                 ("4. Permissões", "Reading + Enable Futures"),
             )
             help_footer = (
-                "A mesma chave atende Spot e Futures no Demo. Se ela foi criada "
+                "A chave do Demo atende o Futures. Se ela foi criada "
                 "sem Futures, edite e habilite a permissão."
             )
         else:
@@ -231,8 +215,8 @@ def _futures_settings(
                 ("4. Restrição de IP", "Opcional"),
             )
             help_footer = (
-                "No Testnet, Spot e Futures são ambientes separados e usam "
-                "chaves diferentes."
+                "No Testnet, o Futures é um ambiente separado do Demo e "
+                "usa chaves próprias."
             )
         steps_html = "".join(
             f'<div class="bn-kv"><span class="bn-kv-label">{step_label}</span>'
@@ -285,8 +269,8 @@ def _futures_settings(
                 else:
                     st.session_state["settings_flash"] = (
                         "warning",
-                        "Validação Futures limpa. A chave compartilhada do Demo "
-                        "continua salva para o Spot.",
+                        "Validação Futures limpa. A chave do Demo "
+                        "continua salva.",
                     )
                     st.rerun()
                 return
@@ -319,8 +303,7 @@ def _futures_settings(
                 binance_api_key=clean_key,
                 binance_api_secret=clean_secret,
             )
-            with st.spinner("Testando Spot e Futures no Demo..."):
-                spot_result = BinanceClient(test_settings).test_connection()
+            with st.spinner("Testando conexão Futures Demo..."):
                 futures_result = BinanceFuturesClient(
                     test_settings
                 ).test_connection()
@@ -331,11 +314,7 @@ def _futures_settings(
                     f"{futures_result.get('message', 'Erro desconhecido')}. "
                     "Confirme se a chave do Demo está com a permissão Enable Futures."
                 )
-                if spot_result["success"]:
-                    st.info(
-                        "A conexão Spot com essa chave funcionou; falta habilitar "
-                        "Futures na mesma chave em demo.binance.com → API Management."
-                    )
+                _show_connection_error_hints(futures_result)
                 return
 
             try:
@@ -344,8 +323,8 @@ def _futures_settings(
                         settings_obj,
                         binance_api_key=clean_key,
                         binance_api_secret=clean_secret,
-                        binance_connected=spot_result["success"],
-                        binance_can_trade=spot_result.get("can_trade", False),
+                        binance_connected=futures_result["success"],
+                        binance_can_trade=futures_result.get("can_trade", False),
                         binance_last_checked_at=checked_at,
                         futures_api_key="",
                         futures_api_secret="",
@@ -359,7 +338,6 @@ def _futures_settings(
                 return
 
             st.session_state.pop("dashboard_data", None)
-            spot_status = "Spot OK" if spot_result["success"] else "Spot sem conexão"
             futures_status = (
                 "Futures OK"
                 if futures_result.get("can_trade")
@@ -367,7 +345,7 @@ def _futures_settings(
             )
             st.session_state["settings_flash"] = (
                 "success" if futures_result.get("can_trade") else "warning",
-                f"Chave do Demo salva. {spot_status}; {futures_status}.",
+                f"Chave do Demo salva com sucesso. {futures_status}.",
             )
             st.rerun()
 
@@ -407,6 +385,7 @@ def _futures_settings(
             "Não foi possível conectar ao Futures Testnet: "
             f"{result.get('message', 'Erro desconhecido')}"
         )
+        _show_connection_error_hints(result)
         return
 
     if connected:
@@ -422,8 +401,8 @@ def _futures_settings(
                     "futures_last_checked_at": "",
                 }
                 flash_message = (
-                    "Validação Futures limpa. A chave compartilhada do Demo "
-                    "continua salva para o Spot."
+                    "Validação Futures limpa. A chave do Demo "
+                    "continua salva."
                 )
             else:
                 changes = {
@@ -444,7 +423,7 @@ def _futures_settings(
 
 
 def _storage_and_restart_controls(database: Database, open_positions) -> None:
-    """Bloco comum de armazenamento local e reinícios, visível em qualquer produto."""
+    """Bloco de armazenamento local e reinícios."""
     st.divider()
     section_header("Armazenamento local", "Onde os dados desta aplicação ficam salvos")
     kv_card(
@@ -494,7 +473,7 @@ def _storage_and_restart_controls(database: Database, open_positions) -> None:
 
 
 def settings(database: Database, settings_obj: Settings, logger: logging.Logger, theme: str = "light") -> None:
-    """Configurações de API."""
+    """Configurações de API (só USD-M Futures)."""
     page_title("Configurações")
     theme_options_block(theme=theme, page="configuracoes")
     open_positions = [
@@ -505,12 +484,12 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
     has_open_positions = bool(open_positions)
     execution_context_locked = has_open_positions or settings_obj.bot_enabled
     st.caption(
-        "Gerenciamento de API — Binance Spot Demo, Testnet e USD-M Futures "
+        "Gerenciamento de API — Binance USD-M Futures "
         "(Demo e Testnet), sem dinheiro real."
     )
     if execution_context_locked:
         st.warning(
-            "Produto, ambiente, modo de execução e chaves ficam bloqueados enquanto "
+            "Ambiente, modo de execução e chaves ficam bloqueados enquanto "
             "o robô estiver ativo ou houver posições abertas. Desative o robô e feche "
             "as posições antes de trocar a conta de execução."
         )
@@ -520,288 +499,5 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
         kind, message = flash
         getattr(st, kind)(message)
 
-    product_options = {
-        "spot": "Spot (long-only)",
-        "usdm_futures": "USD-M Futures (long/short)",
-    }
-    selected_product = st.radio(
-        "Produto",
-        options=list(product_options.keys()),
-        format_func=lambda product: product_options[product],
-        horizontal=True,
-        index=0 if settings_obj.execution_product == "spot" else 1,
-        disabled=execution_context_locked,
-    )
-    if selected_product != settings_obj.execution_product:
-        try:
-            database.set_execution_product(selected_product)
-        except ValueError as exc:
-            st.error(str(exc))
-        else:
-            st.session_state.pop("dashboard_data", None)
-            st.rerun()
-
-    if settings_obj.execution_product == "usdm_futures":
-        _futures_settings(database, settings_obj, execution_context_locked)
-        _storage_and_restart_controls(database, open_positions)
-        return
-
-    if settings_obj.binance_environment == "demo":
-        connected = bool(settings_obj.binance_connected and settings_obj.binance_api_key)
-        can_trade = settings_obj.binance_can_trade
-        environment_label = "Binance Demo"
-        last_checked = settings_obj.binance_last_checked_at
-    else:
-        connected = bool(settings_obj.binance_testnet_connected and settings_obj.binance_testnet_api_key)
-        can_trade = settings_obj.binance_testnet_can_trade
-        environment_label = "Binance Testnet"
-        last_checked = settings_obj.binance_testnet_last_checked_at
-
-    status_col, detail_col = st.columns([1.15, 2], vertical_alignment="center")
-    with status_col:
-        if connected:
-            st.success(f"Conectado ao {environment_label}")
-            if not can_trade:
-                st.warning(
-                    "A conexão permite leitura, mas a chave não tem permissão de "
-                    "negociação. As entradas do robô serão rejeitadas pela Binance."
-                )
-        else:
-            st.warning(f"Desconectado do {environment_label}")
-    with detail_col:
-        st.caption(
-            "As credenciais ficam no SQLite local e são usadas para chamadas à Binance. "
-            "O banco não é criptografado pelo app; proteja o acesso ao arquivo e não o envie ao GitHub."
-        )
-        if last_checked:
-            st.caption(f"Última verificação: {last_checked}")
-
-    environment_options = {
-        "demo": "Binance Demo (demo.binance.com)",
-        "testnet": "Binance Testnet (testnet.binance.vision)",
-    }
-    selected_environment = st.radio(
-        "Ambiente",
-        options=list(environment_options.keys()),
-        format_func=lambda environment: environment_options[environment],
-        horizontal=True,
-        index=0 if settings_obj.binance_environment == "demo" else 1,
-        disabled=execution_context_locked,
-    )
-
-    if selected_environment != settings_obj.binance_environment:
-        try:
-            database.save_settings(
-                replace(settings_obj, binance_environment=selected_environment)
-            )
-        except ValueError as exc:
-            st.error(str(exc))
-        else:
-            st.rerun()
-
-    st.divider()
-    section_header(
-        "Modo de execução",
-        "Defina se o motor simula localmente ou envia ordens para o ambiente de teste ativo",
-    )
-    execution_environment = (
-        "Binance Demo"
-        if settings_obj.binance_environment == "demo"
-        else "Binance Testnet"
-    )
-    mode_options = {
-        "simulated": "Simulado (carteira local)",
-        "demo": f"{execution_environment} (ordens de teste)",
-    }
-    selected_mode = st.radio(
-        "Modo",
-        options=list(mode_options.keys()),
-        format_func=lambda mode: mode_options[mode],
-        horizontal=True,
-        index=0 if settings_obj.execution_mode == "simulated" else 1,
-        key="execution_mode_radio",
-        disabled=execution_context_locked,
-    )
-    if selected_mode != settings_obj.execution_mode:
-        try:
-            database.set_execution_mode(selected_mode)
-        except ValueError as exc:
-            st.error(str(exc))
-        else:
-            st.session_state.pop("dashboard_data", None)
-            label = mode_options[selected_mode]
-            st.session_state["settings_flash"] = (
-                "warning",
-                f"Modo de execução alterado para: {label}.",
-            )
-            st.rerun()
-
-    if selected_mode == "demo":
-        if not connected:
-            st.error(
-                f"Conecte as chaves da {execution_environment} antes de ativar ordens."
-            )
-        st.warning(
-            f"No modo {execution_environment} o robô envia ordens MARKET para a "
-            "conta de teste ativa (saldo de teste, sem dinheiro real)."
-        )
-    else:
-        st.info(
-            "No modo simulado as operações ficam apenas na carteira local do app e "
-            "não são enviadas para a Binance. Se houver conta conectada, taxas e spread "
-            "são estimados com dados atuais; sem conexão, ou se a consulta falhar, o "
-            "resultado pode não incluir esses custos."
-        )
-
-    if selected_environment == "demo":
-        current_key = settings_obj.binance_api_key
-        current_secret = settings_obj.binance_api_secret
-    else:
-        current_key = settings_obj.binance_testnet_api_key
-        current_secret = settings_obj.binance_testnet_api_secret
-
-    form_col, help_col = st.columns([1.55, 1], gap="medium")
-
-    with form_col:
-        with st.form("api_keys"):
-            st.subheader(f"Chaves API — {environment_label}")
-            st.caption("Informe as chaves de leitura criadas no ambiente selecionado.")
-
-            api_key = st.text_input(
-                "API Key",
-                value=current_key,
-                type="password",
-                placeholder="Cole sua API Key aqui",
-                disabled=execution_context_locked,
-            )
-            api_secret = st.text_input(
-                "API Secret",
-                value=current_secret,
-                type="password",
-                placeholder="Cole sua API Secret aqui",
-                disabled=execution_context_locked,
-            )
-
-            submitted = st.form_submit_button(
-                "Salvar e testar",
-                type="primary",
-                use_container_width=True,
-                disabled=execution_context_locked,
-            )
-
-    with help_col:
-        _help_card(selected_environment)
-
-    if submitted:
-        clean_key = api_key.strip()
-        clean_secret = api_secret.strip()
-
-        if clean_key and len(clean_key) < 20:
-            st.error("API Key deve ter pelo menos 20 caracteres")
-            return
-
-        if clean_secret and len(clean_secret) < 20:
-            st.error("API Secret deve ter pelo menos 20 caracteres")
-            return
-
-        if bool(clean_key) != bool(clean_secret):
-            st.error("Preencha ambos os campos ou deixe ambos vazios")
-            return
-
-        if clean_key and clean_secret:
-            if selected_environment == "demo":
-                test_settings = replace(
-                    settings_obj,
-                    binance_api_key=clean_key,
-                    binance_api_secret=clean_secret,
-                    binance_environment="demo",
-                )
-            else:
-                test_settings = replace(
-                    settings_obj,
-                    binance_testnet_api_key=clean_key,
-                    binance_testnet_api_secret=clean_secret,
-                    binance_environment="testnet",
-                )
-
-            with st.spinner("Testando conexão..."):
-                result = BinanceClient(test_settings).test_connection()
-
-            checked_at = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-
-            if result["success"]:
-                if selected_environment == "demo":
-                    final_settings = replace(
-                        settings_obj,
-                        binance_api_key=clean_key,
-                        binance_api_secret=clean_secret,
-                        binance_connected=True,
-                        binance_can_trade=result.get("can_trade", False),
-                        binance_last_checked_at=checked_at,
-                        binance_environment="demo",
-                    )
-                else:
-                    final_settings = replace(
-                        settings_obj,
-                        binance_testnet_api_key=clean_key,
-                        binance_testnet_api_secret=clean_secret,
-                        binance_testnet_connected=True,
-                        binance_testnet_can_trade=result.get("can_trade", False),
-                        binance_testnet_last_checked_at=checked_at,
-                        binance_environment="testnet",
-                    )
-
-                database.save_settings(final_settings)
-                st.session_state.pop("dashboard_data", None)
-                logger.info(f"Chaves do {environment_label} salvas e testadas com sucesso")
-                if result.get("can_trade"):
-                    st.session_state["settings_flash"] = (
-                        "success",
-                        "Conexão estabelecida com sucesso e com permissão de negociação.",
-                    )
-                else:
-                    st.session_state["settings_flash"] = (
-                        "warning",
-                        "Conexão de leitura estabelecida, mas a chave não pode negociar.",
-                    )
-                st.rerun()
-
-            st.error(f"Não foi possível conectar: {result.get('message', 'Erro desconhecido')}")
-            code = result.get("error_code")
-            if code == -2015:
-                st.warning(
-                    "Chave inválida, bloqueada por IP ou criada fora do ambiente selecionado. "
-                    "Confira as permissões de leitura."
-                )
-            elif code == -1022:
-                st.warning("API Secret incorreta. Copie novamente a chave HMAC.")
-            elif code == -1021:
-                st.warning("Relógio do sistema dessincronizado com a Binance. Sincronize o horário e tente de novo.")
-        else:
-            if selected_environment == "demo":
-                final_settings = replace(
-                    settings_obj,
-                    binance_api_key="",
-                    binance_api_secret="",
-                    binance_connected=False,
-                    binance_can_trade=False,
-                    binance_last_checked_at="",
-                    binance_environment="demo",
-                )
-            else:
-                final_settings = replace(
-                    settings_obj,
-                    binance_testnet_api_key="",
-                    binance_testnet_api_secret="",
-                    binance_testnet_connected=False,
-                    binance_testnet_can_trade=False,
-                    binance_testnet_last_checked_at="",
-                    binance_environment="testnet",
-                )
-
-            database.save_settings(final_settings)
-            st.session_state.pop("dashboard_data", None)
-            st.session_state["settings_flash"] = ("info", "Chaves removidas")
-            st.rerun()
-
+    _futures_settings(database, settings_obj, execution_context_locked)
     _storage_and_restart_controls(database, open_positions)

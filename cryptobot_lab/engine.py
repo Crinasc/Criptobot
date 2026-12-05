@@ -194,13 +194,11 @@ class ExecutionEngine:
         self,
         database: Database,
         cost_calculator_factory: Callable[[str], CostCalculator | None] | None = None,
-        demo_client_factory: Callable[[Any], Any] | None = None,
         futures_client_factory: Callable[[Any], Any] | None = None,
     ):
         self.db = database
         self.wallet_manager = SimulatedWalletManager(database)
         self.cost_calculator_factory = cost_calculator_factory
-        self.demo_client_factory = demo_client_factory
         self.futures_client_factory = futures_client_factory
         self.logger = logging.getLogger("cryptobot_lab.engine")
 
@@ -284,14 +282,6 @@ class ExecutionEngine:
             )
             for item in open_positions
         )
-
-    def _build_demo_client(self, settings):
-        """Cria o cliente da Binance usado para enviar ordens reais na Demo."""
-        if self.demo_client_factory is not None:
-            return self.demo_client_factory(settings)
-        from cryptobot_lab.binance_client import BinanceClient
-
-        return BinanceClient(settings)
 
     def _build_futures_client(self, settings):
         """Cria o cliente USD-M Futures (Demo ou Testnet)."""
@@ -484,78 +474,6 @@ class ExecutionEngine:
                 )
         return last
 
-    def sync_wallet_from_demo(
-        self,
-        current_price: float,
-        realized_delta: float = 0.0,
-        prices: dict[str, float] | None = None,
-    ):
-        """
-        Espelha o saldo em USDT da conta Demo na carteira local.
-
-        O saldo disponível para novas compras passa a ser o saldo livre do
-        ambiente de teste ativo,
-        e o capital investido é o custo das posições abertas registradas no app.
-        """
-        try:
-            settings = self.db.load_settings()
-        except Exception:
-            return None
-        if settings.execution_mode != "demo":
-            return None
-        # O saldo Futures é contabilizado pela margem local; não espelhar o Spot.
-        if settings.execution_product == "usdm_futures":
-            return None
-
-        try:
-            client = self._build_demo_client(settings)
-            if not client.is_configured():
-                return None
-            result = client.get_balances(("USDT",))
-            if not result.get("success"):
-                return None
-            free_usdt = float(result["data"].get("USDT", {}).get("free", 0.0))
-            positions = [p for p in self.db.get_all_positions() if p.status == "open"]
-            marks = prices or {}
-            unrealized = sum(
-                self.wallet_manager._unrealized_for(p, marks.get(p.symbol, current_price))
-                for p in positions
-            )
-
-            # Posições short são simuladas localmente (Spot Demo não tem margem short).
-            # Não sobrescrevemos a carteira com o saldo livre da Demo quando há short,
-            # senão perdemos a contabilidade da margem/realized local.
-            has_simulated_short = any(p.side == "short" for p in positions)
-            existing = self.db.load_wallet()
-            if has_simulated_short:
-                wallet = DBWallet(
-                    initial_capital=existing.initial_capital,
-                    available_balance=existing.available_balance,
-                    invested_capital=existing.invested_capital,
-                    total_equity=existing.available_balance + existing.invested_capital + unrealized,
-                    realized_pnl=existing.realized_pnl + realized_delta,
-                    unrealized_pnl=unrealized,
-                    updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                )
-                self.db.save_wallet(wallet, record_event=False)
-                return wallet
-
-            invested = sum(p.quantity * p.avg_entry_price for p in positions)
-            wallet = DBWallet(
-                initial_capital=existing.initial_capital,
-                available_balance=free_usdt,
-                invested_capital=invested,
-                total_equity=free_usdt + invested + unrealized,
-                realized_pnl=existing.realized_pnl + realized_delta,
-                unrealized_pnl=unrealized,
-                updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            )
-            self.db.save_wallet(wallet, record_event=False)
-            return wallet
-        except Exception as exc:
-            self.logger.warning(f"Falha ao sincronizar carteira da Binance: {exc}")
-            return None
-
     # ---------- reconciliação local x Binance (NF2) ----------
     # Posições externas ("Binance como fonte da verdade"):
     # uma posição que existe na Binance sem registro local é IMPORTADA com
@@ -564,11 +482,10 @@ class ExecutionEngine:
     # local: nenhuma estratégia a gerencia (não existe estratégia com id
     # "binance"), ela nunca herda stop nem motivo de entrada de estratégia,
     # e o stop registrado é só o que a Binance já tem aberto (ou 0.0, sem
-    # stop, no Spot). O preço de entrada do Futures é o entryPrice real da
-    # Binance; no Spot manual ele é ESTIMADO a partir do último fill de
-    # compra e marcado como estimado no evento. A carteira local continua
-    # sendo a contabilidade (nunca é sobrescrita pela reconciliação); o
-    # saldo da Binance é comparado e divergências viram alerta + evento.
+    # stop na corretora). O preço de entrada do Futures é o entryPrice real
+    # da Binance. A carteira local continua sendo a contabilidade (nunca é
+    # sobrescrita pela reconciliação); o saldo da Binance é comparado e
+    # divergências viram alerta + evento.
 
     def _record_reconcile_event(self, description: str) -> None:
         """Registra a correção/divergência em app_events (visível no app).
@@ -643,11 +560,8 @@ class ExecutionEngine:
             settings = self.db.load_settings()
         except Exception:
             return {**summary, "error": "não foi possível ler as settings"}
-        if (
-            settings.execution_mode != "demo"
-            or settings.execution_product != "usdm_futures"
-        ):
-            return {**summary, "skipped": True, "reason": "modo/produto diferente de Futures Demo"}
+        if settings.execution_mode != "demo":
+            return {**summary, "skipped": True, "reason": "modo diferente de Futures Demo"}
         try:
             client = self._build_futures_client(settings)
         except Exception as exc:
@@ -1090,672 +1004,6 @@ class ExecutionEngine:
             }
         )
         self._record_reconcile_event(message)
-
-    def reconcile_spot_startup(self) -> dict:
-        """Reconciliação do Spot na inicialização (NF2).
-
-        A Binance é a fonte da verdade:
-        - Saldo em BTC (ou outro ativo) sem posição local: tenta importar
-          como posição externa (strategy_id="binance") com o preço de
-          entrada ESTIMADO a partir do último fill de compra; sem fill de
-          compra, só alerta (o saldo já aparece via snapshot).
-        - Ordem aberta na Binance sem registro local: só alerta, nunca
-          opera sobre ela. Nunca fecha nada automaticamente.
-        - Toda correção/divergência gera um registro em app_events, além
-          do log. O resumo inclui as importações (imported_external).
-        """
-        summary: dict = {
-            "product": "spot",
-            "checked_symbols": [],
-            "alerts": [],
-            "imported_external": [],
-        }
-        try:
-            settings = self.db.load_settings()
-        except Exception:
-            return {**summary, "error": "não foi possível ler as settings"}
-        if (
-            settings.execution_mode != "demo"
-            or settings.execution_product == "usdm_futures"
-        ):
-            return {**summary, "skipped": True, "reason": "modo/produto diferente de Spot Demo"}
-        try:
-            client = self._build_demo_client(settings)
-        except Exception as exc:
-            return {**summary, "error": f"falha ao preparar cliente Demo: {exc}"}
-        if not client.is_configured():
-            return {**summary, "skipped": True, "reason": "cliente Demo não configurado"}
-
-        open_positions = [
-            p for p in self.db.get_all_positions() if p.status == "open"
-        ]
-        symbols = sorted({p.symbol for p in open_positions} | {"BTCUSDT"})
-        get_open_orders = getattr(client, "get_open_orders", None)
-        for symbol in symbols:
-            summary["checked_symbols"].append(symbol)
-            if get_open_orders is not None:
-                try:
-                    orders = get_open_orders(symbol)
-                except Exception as exc:
-                    orders = {"success": False, "message": str(exc)}
-                if orders.get("success") and orders.get("orders"):
-                    message = (
-                        f"Divergência Spot {symbol}: há "
-                        f"{len(orders['orders'])} ordem(ns) aberta(s) na Binance "
-                        "sem gestão local; nenhuma ação automática."
-                    )
-                    self._reconcile_alert(summary, message)
-                elif not orders.get("success"):
-                    self.logger.warning(
-                        f"Reconciliação Spot {symbol}: não foi possível consultar "
-                        f"ordens abertas ({orders.get('message')})"
-                    )
-            base_asset = symbol[:-4] if symbol.upper().endswith("USDT") else symbol
-            try:
-                balances = client.get_balances((base_asset,))
-            except Exception as exc:
-                self.logger.warning(
-                    f"Reconciliação Spot {symbol}: falha ao consultar saldo: {exc}"
-                )
-                continue
-            if not balances.get("success"):
-                continue
-            free_base = float(
-                balances["data"].get(base_asset, {}).get("free", 0.0) or 0.0
-            )
-            local_long = next(
-                (
-                    p
-                    for p in open_positions
-                    if p.symbol == symbol and p.side == "long"
-                ),
-                None,
-            )
-            if free_base > 0 and local_long is None:
-                imported = self._import_external_spot_position(
-                    symbol, base_asset, free_base, client, summary
-                )
-                if not imported:
-                    message = (
-                        f"Divergência Spot {symbol}: saldo de {free_base} {base_asset} "
-                        "na Binance sem posição long local correspondente; nenhuma "
-                        "ação automática."
-                    )
-                    self._reconcile_alert(summary, message)
-            elif local_long is not None and free_base <= 0:
-                message = (
-                    f"Divergência Spot {symbol}: posição long local aberta "
-                    f"(#{local_long.id}) mas saldo de {base_asset} zerado na "
-                    "Binance; nenhuma ação automática."
-                )
-                self._reconcile_alert(summary, message)
-        return summary
-
-    def _import_external_spot_position(
-        self,
-        symbol: str,
-        base_asset: str,
-        free_base: float,
-        client,
-        summary: dict,
-    ) -> bool:
-        """Importa saldo Spot sem posição local como posição externa.
-
-        O preço de entrada é ESTIMADO a partir do último fill de compra
-        em get_trade_history: o Spot não informa entryPrice da posição, e
-        o saldo pode misturar várias compras. Sem nenhum fill de compra,
-        NÃO importa — só alerta (o saldo já aparece via snapshot). Fato,
-        não plano: strategy_id="binance", sem stop de estratégia
-        (stop_price 0.0; o Spot não tem stop na corretora) e sem motivo de
-        entrada. Retorna True se importou.
-        """
-        get_history = getattr(client, "get_trade_history", None)
-        if get_history is None:
-            return False
-        try:
-            history = get_history(symbol)
-        except Exception as exc:
-            self.logger.warning(
-                f"Reconciliação Spot {symbol}: falha ao consultar histórico: {exc}"
-            )
-            return False
-        if not history.get("success"):
-            return False
-        buys = []
-        for item in history.get("data") or []:
-            if str(item.get("side")) != "buy":
-                continue
-            price = float(item.get("price") or 0)
-            if price <= 0:
-                # Formato sem preço médio: estima por quote_qty/quantity.
-                quantity = float(item.get("quantity") or 0)
-                quote_qty = float(item.get("quote_qty") or 0)
-                price = quote_qty / quantity if quantity > 0 else 0.0
-            if price > 0:
-                buys.append({**item, "price": price})
-        if not buys:
-            return False
-        # get_trade_history devolve os fills ordenados por tempo.
-        last_buy = buys[-1]
-        entry_price = float(last_buy["price"])
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        opened_at = self._order_time(last_buy.get("time")) or now
-        position = Position(
-            id=0,
-            symbol=symbol,
-            side="long",
-            quantity=free_base,
-            entry_price=entry_price,
-            avg_entry_price=entry_price,
-            current_price=entry_price,
-            stop_price=0.0,
-            take_profit_price=0.0,
-            strategy_id="binance",
-            status="open",
-            opened_at=opened_at,
-            closed_at="",
-            realized_pnl=0.0,
-            fees_paid=0.0,
-            exchange_stop_id="",
-        )
-        try:
-            position_id = self._create_external_position(position)
-        except Exception as exc:
-            message = (
-                f"Reconciliação Spot {symbol}: não foi possível importar a "
-                f"posição externa da Binance: {exc}"
-            )
-            self._reconcile_alert(summary, message)
-            return False
-        order_id = str(last_buy.get("order_id") or "")
-        trade = Trade(
-            id=0,
-            position_id=position_id,
-            symbol=symbol,
-            side="buy",
-            quantity=free_base,
-            price=entry_price,
-            fee=0.0,
-            spread_cost=0.0,
-            slippage_cost=0.0,
-            total_cost=0.0,
-            is_entry=True,
-            executed_at=opened_at,
-            strategy_id="binance",
-            cost_breakdown={
-                "mode": "demo",
-                "source": "binance",
-                "external": True,
-                "estimated_entry": True,
-                "fill_quantity": float(last_buy.get("quantity") or 0.0),
-                "order_id": order_id,
-            },
-            exchange_order_id=f"demo:{order_id}" if order_id else "",
-        )
-        self.db.create_trade(trade)
-        message = (
-            f"Posição externa Spot importada da Binance: {free_base} "
-            f"{base_asset} ({symbol}) com preço de entrada ESTIMADO "
-            f"{entry_price:.2f} USDT (último fill de compra da Binance, "
-            f"ordem {order_id or 'desconhecida'}); sem stop de estratégia; "
-            "nenhuma ordem enviada."
-        )
-        self.logger.warning(message)
-        summary["imported_external"].append(
-            {
-                "position_id": position_id,
-                "symbol": symbol,
-                "side": "long",
-                "quantity": free_base,
-                "entry_price": entry_price,
-                "estimated_entry": True,
-                "order_id": order_id,
-            }
-        )
-        self._record_reconcile_event(message)
-        return True
-
-    def _execute_demo_buy(
-        self,
-        settings,
-        strategy_id: str,
-        symbol: str,
-        price: float,
-        quantity: float | None,
-        usdt_amount: float | None,
-        stop_price: float,
-    ) -> ExecutionResult:
-        """Compra MARKET no ambiente de teste ativo: abre long ou fecha short."""
-        environment_label = self._environment_label(settings)
-        position = self.db.get_open_position(strategy_id)
-        if position and position.side == "short":
-            return self._execute_demo_buy_to_close_short(
-                settings, position, symbol, price, quantity, usdt_amount
-            )
-        if position and position.side == "long":
-            return ExecutionResult(False, "Já existe posição long aberta para esta estratégia.")
-        if stop_price <= 0:
-            return ExecutionResult(
-                False,
-                "Operação recusada: toda entrada precisa de stop loss.",
-            )
-
-        try:
-            client = self._build_demo_client(settings)
-        except Exception as exc:
-            return ExecutionResult(False, f"Falha ao preparar cliente {environment_label}: {exc}")
-        if not client.is_configured():
-            return ExecutionResult(
-                False,
-                f"Modo de teste ativo, mas as chaves da API para {environment_label} não estão configuradas.",
-            )
-
-        if quantity is not None:
-            quote_amount = quantity * price
-        elif usdt_amount is not None:
-            quote_amount = usdt_amount
-        else:
-            return ExecutionResult(False, "Deve informar quantity ou usdt_amount")
-
-        filters = client.get_symbol_filters(symbol)
-        if not filters.get("success"):
-            return ExecutionResult(False, filters.get("message", "Falha ao consultar regras do par."))
-        rules = filters["data"]
-        if rules.get("status") and rules["status"] != "TRADING":
-            return ExecutionResult(False, f"O par {symbol} não está habilitado para negociação.")
-
-        balances = client.get_balances((rules["quote_asset"],))
-        if not balances.get("success"):
-            return ExecutionResult(False, balances.get("message", "Falha ao consultar saldo."))
-        free_quote = float(balances["data"].get(rules["quote_asset"], {}).get("free", 0.0))
-
-        # Nunca gasta mais do que o saldo livre (com folga para oscilação do preço).
-        quote_amount = round(min(quote_amount, free_quote * 0.999), 8)
-        if quote_amount <= 0:
-            return ExecutionResult(False, f"Saldo disponível insuficiente na conta {environment_label}.")
-        if quote_amount < rules["min_notional"]:
-            return ExecutionResult(
-                False,
-                f"Ordem abaixo do mínimo de {environment_label}: {quote_amount:.2f} {rules['quote_asset']} "
-                f"< {rules['min_notional']:.2f}.",
-            )
-
-        fill, error = self._place_and_resolve_fill(
-            client,
-            lambda coid: client.place_market_buy(
-                symbol, quote_amount, new_client_order_id=coid
-            ),
-            symbol,
-            rules["base_asset"],
-            rules["quote_asset"],
-            "compra Spot",
-        )
-        if fill is None:
-            return ExecutionResult(False, error)
-        if fill["avg_price"] <= 0:
-            return ExecutionResult(
-                False, f"{environment_label} executou a ordem, mas sem preço médio válido."
-            )
-        # Arredonda para o step negociável: a posição precisa ser vendável
-        # exatamente pela quantidade registrada.
-        market_step = rules.get("market_step_size", rules["step_size"])
-        net_qty = self._round_qty(fill["net_base_qty"], market_step)
-        if net_qty <= 0:
-            return ExecutionResult(False, "Quantidade líquida recebida inválida.")
-        if net_qty < rules.get("market_min_qty", rules["min_qty"]):
-            return ExecutionResult(
-                False,
-                "A quantidade líquida comprada ficou abaixo do mínimo negociável para ordens MARKET.",
-            )
-
-        avg_price = fill["avg_price"]
-        now = self._order_time(fill.get("transact_time")) or datetime.now(
-            timezone.utc
-        ).isoformat(timespec="seconds")
-
-        position = Position(
-            id=0,
-            symbol=symbol,
-            side="long",
-            quantity=net_qty,
-            entry_price=avg_price,
-            avg_entry_price=avg_price,
-            current_price=avg_price,
-            stop_price=stop_price,
-            take_profit_price=0.0,
-            strategy_id=strategy_id,
-            status="open",
-            opened_at=now,
-            closed_at="",
-            realized_pnl=0.0,
-            fees_paid=fill["fee_quote"],
-        )
-        try:
-            position_id = self.db.create_position(position)
-            position = Position(**{**position.__dict__, "id": position_id})
-        except Exception as exc:
-            self.logger.exception("Compra em conta de teste executada sem registro local")
-            return ExecutionResult(
-                False,
-                f"{environment_label} executou a compra (ordem {fill['order_id']}), mas o app não gravou "
-                f"a posição: {exc}",
-            )
-
-        trade = Trade(
-            id=0,
-            position_id=position_id,
-            symbol=symbol,
-            side="buy",
-            quantity=net_qty,
-            price=avg_price,
-            fee=fill["fee_quote"],
-            spread_cost=0.0,
-            slippage_cost=0.0,
-            total_cost=fill["fee_quote"],
-            is_entry=True,
-            executed_at=now,
-            strategy_id=strategy_id,
-            cost_breakdown={
-                "mode": "demo",
-                "order_id": fill["order_id"],
-                "client_order_id": fill.get("client_order_id", ""),
-                "executed_qty": fill["executed_qty"],
-                "quote_qty": fill["quote_qty"],
-                "base_commission": fill["base_commission"],
-                "quote_commission": fill["quote_commission"],
-            },
-            exchange_order_id=f"demo:{fill['order_id']}",
-        )
-        self.db.create_trade(trade)
-        self.sync_wallet_from_demo(avg_price)
-
-        return ExecutionResult(
-            success=True,
-            message=(
-                f"Compra {environment_label} executada: {net_qty:.8f} {symbol} @ {avg_price:,.2f} "
-                f"(ordem {fill['order_id']})"
-            ),
-            position=position,
-            trade=trade,
-            wallet=self.db.load_wallet(),
-        )
-
-
-    def _execute_demo_buy_to_close_short(
-        self,
-        settings,
-        position: Position,
-        symbol: str,
-        price: float,
-        quantity: float | None,
-        usdt_amount: float | None,
-    ) -> ExecutionResult:
-        """Fecha short legado local; Spot Demo/Testnet não abre short nativo.
-
-        Auditoria (Binance como fonte da verdade): este é o ÚNICO caminho
-        de execução que registra posição/trade sem verificar um fill na
-        Binance — e é intencional: o short que ele fecha nunca existiu na
-        corretora (é simulado localmente; o Spot Demo não tem short
-        nativo), então não há ordem nem fill para confirmar. O trade
-        gravado aqui é só a contabilidade local do encerramento, ao preço
-        de referência informado. Nenhuma ordem é enviada. Todos os demais
-        caminhos (_execute_demo_buy/_execute_demo_sell/_execute_futures_open/
-        _execute_futures_close) só registram depois de
-        _place_and_resolve_fill confirmar o fill.
-        """
-        environment_label = self._environment_label(settings)
-        if quantity is None and usdt_amount is not None:
-            quantity = usdt_amount / price
-        elif quantity is None:
-            quantity = position.quantity
-        quantity = min(self._round_qty(quantity), position.quantity)
-        if quantity <= 0:
-            return ExecutionResult(False, "Quantidade inválida para fechar short.")
-
-        calculator = self._get_cost_calculator(symbol)
-        total_cost = 0.0
-        fee = 0.0
-        spread_cost = 0.0
-        slippage_cost = 0.0
-        cost_breakdown = None
-        if calculator:
-            leg = calculator.calculate_single_leg(
-                price=price, quantity=quantity, is_buy=True, is_maker=False
-            )
-            fee = leg["fee"]
-            spread_cost = leg["spread_cost"]
-            slippage_cost = leg["slippage_cost"]
-            total_cost = leg["total_cost"]
-            cost_breakdown = CostBreakdown(
-                gross_value=0.0,
-                buy_fee=fee,
-                sell_fee=0.0,
-                spread_cost=spread_cost,
-                slippage_cost=slippage_cost,
-                total_costs=total_cost,
-                net_profit=-total_cost,
-                entry_price=price,
-                exit_price=0.0,
-                quantity=quantity,
-                side="buy",
-                is_maker=False,
-                commission_used=leg["commission_used"],
-                spread_pct_used=leg["spread_pct"],
-                slippage_pct_used=0.0,
-            )
-
-        gross_pnl = (position.avg_entry_price - price) * quantity
-        net_pnl = gross_pnl - total_cost - self._entry_fee_share(position, quantity)
-        remaining = position.quantity - quantity
-        if remaining <= 0.000001:
-            remaining = 0.0
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        new_realized = position.realized_pnl + net_pnl
-        new_fees = position.fees_paid + total_cost
-        updated_position = Position(
-            id=position.id,
-            symbol=position.symbol,
-            side=position.side,
-            quantity=remaining,
-            entry_price=position.entry_price,
-            avg_entry_price=position.avg_entry_price,
-            current_price=price,
-            stop_price=position.stop_price,
-            take_profit_price=position.take_profit_price,
-            strategy_id=position.strategy_id,
-            status="closed" if remaining <= 0 else "open",
-            opened_at=position.opened_at,
-            closed_at=now if remaining <= 0 else "",
-            realized_pnl=new_realized,
-            fees_paid=new_fees,
-        )
-        self.db.update_position(updated_position)
-        # A margem devolvida é nocional da perna + taxa de entrada da perna.
-        # O net_pnl já desconta essa taxa de entrada, então devolver também
-        # position.fees_paid (todas as taxas) reembolsaria taxas (C4) e
-        # passar o realizado acumulado somaria o parcial duas vezes.
-        released_margin = (
-            position.quantity * position.avg_entry_price
-            + self._entry_fee_share(position, position.quantity)
-            if remaining <= 0
-            else quantity * position.avg_entry_price
-            + self._entry_fee_share(position, quantity)
-        )
-        if remaining <= 0:
-            self.wallet_manager.release_margin(released_margin, net_pnl)
-        else:
-            self.wallet_manager.release_margin(
-                released_margin, net_pnl,
-                unrealized_pnl=self._recalc_unrealized_pnl(),
-            )
-        trade = Trade(
-            id=0,
-            position_id=position.id,
-            symbol=symbol,
-            side="buy",
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            spread_cost=spread_cost,
-            slippage_cost=slippage_cost,
-            total_cost=total_cost,
-            is_entry=False,
-            executed_at=now,
-            strategy_id=position.strategy_id,
-            cost_breakdown=cost_breakdown.to_dict() if cost_breakdown else "",
-        )
-        self.db.create_trade(trade)
-        # C5: o release_margin acima já somou o net_pnl desta perna ao
-        # realizado. O sync só espelha o saldo livre da Binance; passar o
-        # realized_delta somaria o mesmo P&L uma segunda vez.
-        self.sync_wallet_from_demo(price)
-        return ExecutionResult(
-            success=True,
-            message=f"Short local fechado ({environment_label}): {quantity} {symbol} @ {price:,.2f} | P&L: {net_pnl:.2f} USDT",
-            position=self.db.get_position(position.id),
-            trade=trade,
-            wallet=self.db.load_wallet(),
-            cost_breakdown=cost_breakdown,
-        )
-
-    def _execute_demo_sell(
-        self,
-        settings,
-        strategy_id: str,
-        symbol: str,
-        price: float,
-        quantity: float | None,
-        close_position: bool,
-        stop_price: float = 0.0,
-    ) -> ExecutionResult:
-        """Venda MARKET no ambiente de teste ativo: fecha posição long."""
-        environment_label = self._environment_label(settings)
-        position = self.db.get_open_position(strategy_id)
-        if not position or position.side != "long":
-            return ExecutionResult(
-                False,
-                "Nenhuma posição long aberta para vender. Abrir short não é permitido.",
-            )
-
-        try:
-            client = self._build_demo_client(settings)
-        except Exception as exc:
-            return ExecutionResult(False, f"Falha ao preparar cliente {environment_label}: {exc}")
-        if not client.is_configured():
-            return ExecutionResult(
-                False,
-                f"Modo de teste ativo, mas as chaves da API para {environment_label} não estão configuradas.",
-            )
-
-        filters = client.get_symbol_filters(symbol)
-        if not filters.get("success"):
-            return ExecutionResult(False, filters.get("message", "Falha ao consultar regras do par."))
-        rules = filters["data"]
-        if rules.get("status") and rules["status"] != "TRADING":
-            return ExecutionResult(False, f"O par {symbol} não está habilitado para negociação.")
-
-        sell_qty = position.quantity if (quantity is None or close_position) else min(
-            quantity, position.quantity
-        )
-        market_step = rules.get("market_step_size", rules["step_size"])
-        sell_qty = self._round_qty(sell_qty, market_step)
-        if sell_qty <= 0:
-            return ExecutionResult(False, "Quantidade de venda inválida após arredondamento.")
-        if sell_qty < rules.get("market_min_qty", rules["min_qty"]):
-            return ExecutionResult(
-                False,
-                "A quantidade de venda está abaixo do mínimo negociável para ordens MARKET.",
-            )
-
-        fill, error = self._place_and_resolve_fill(
-            client,
-            lambda coid: client.place_market_sell(
-                symbol, sell_qty, new_client_order_id=coid
-            ),
-            symbol,
-            rules["base_asset"],
-            rules["quote_asset"],
-            "venda Spot",
-        )
-        if fill is None:
-            return ExecutionResult(False, error)
-        if fill["avg_price"] <= 0:
-            return ExecutionResult(
-                False, f"{environment_label} executou a ordem, mas sem preço médio válido."
-            )
-
-        avg_price = fill["avg_price"]
-        gross_pnl = (avg_price - position.avg_entry_price) * fill["executed_qty"]
-        net_pnl = (
-            gross_pnl
-            - fill["fee_quote"]
-            - self._entry_fee_share(position, fill["executed_qty"])
-        )
-        remaining = position.quantity - fill["executed_qty"]
-        # Poeira abaixo do step size é tratada como posição encerrada.
-        if remaining < rules["step_size"] or remaining <= 0:
-            remaining = 0.0
-
-        now = self._order_time(fill.get("transact_time")) or datetime.now(
-            timezone.utc
-        ).isoformat(timespec="seconds")
-        updated_position = Position(
-            id=position.id,
-            symbol=position.symbol,
-            side=position.side,
-            quantity=remaining,
-            entry_price=position.entry_price,
-            avg_entry_price=position.avg_entry_price,
-            current_price=avg_price,
-            stop_price=position.stop_price,
-            take_profit_price=position.take_profit_price,
-            strategy_id=position.strategy_id,
-            status="closed" if remaining <= 0 else "open",
-            opened_at=position.opened_at,
-            closed_at=now if remaining <= 0 else "",
-            realized_pnl=position.realized_pnl + net_pnl,
-            fees_paid=position.fees_paid + fill["fee_quote"],
-        )
-        self.db.update_position(updated_position)
-
-        trade = Trade(
-            id=0,
-            position_id=position.id,
-            symbol=symbol,
-            side="sell",
-            quantity=fill["executed_qty"],
-            price=avg_price,
-            fee=fill["fee_quote"],
-            spread_cost=0.0,
-            slippage_cost=0.0,
-            total_cost=fill["fee_quote"],
-            is_entry=False,
-            executed_at=now,
-            strategy_id=strategy_id,
-            cost_breakdown={
-                "mode": "demo",
-                "order_id": fill["order_id"],
-                "client_order_id": fill.get("client_order_id", ""),
-                "executed_qty": fill["executed_qty"],
-                "quote_qty": fill["quote_qty"],
-                "base_commission": fill["base_commission"],
-                "quote_commission": fill["quote_commission"],
-            },
-            exchange_order_id=f"demo:{fill['order_id']}",
-        )
-        self.db.create_trade(trade)
-        self.sync_wallet_from_demo(avg_price, realized_delta=net_pnl)
-
-        return ExecutionResult(
-            success=True,
-            message=(
-                f"Venda {environment_label} executada: {fill['executed_qty']:.8f} {symbol} @ "
-                f"{avg_price:,.2f} | P&L: {net_pnl:.2f} USDT (ordem {fill['order_id']})"
-            ),
-            position=self.db.get_position(position.id),
-            trade=trade,
-            wallet=self.db.load_wallet(),
-        )
 
     def _record_unprotected_futures_position(
         self,
@@ -2345,7 +1593,7 @@ class ExecutionEngine:
             exchange_stop_id=stop_id,
         )
         self.db.update_position(updated)
-        # Ver _execute_demo_buy_to_close_short: devolve-se nocional da perna
+        # Devolve-se nocional da perna
         # + taxa de entrada da perna, nunca position.fees_paid (C4/NF17).
         released_margin = (
             position.quantity * position.avg_entry_price
@@ -2446,27 +1694,23 @@ class ExecutionEngine:
             if blocked is not None:
                 return blocked
         if settings.execution_mode == "demo":
-            if settings.execution_product == "usdm_futures":
-                if position and position.side == "short":
-                    return self._execute_futures_close(
-                        settings,
-                        position,
-                        price,
-                        quantity,
-                        close_position=quantity is None,
-                    )
-                return self._execute_futures_open(
+            if position and position.side == "short":
+                return self._execute_futures_close(
                     settings,
-                    strategy_id,
-                    symbol,
-                    "long",
+                    position,
                     price,
                     quantity,
-                    usdt_amount,
-                    stop_price,
+                    close_position=quantity is None,
                 )
-            return self._execute_demo_buy(
-                settings, strategy_id, symbol, price, quantity, usdt_amount, stop_price
+            return self._execute_futures_open(
+                settings,
+                strategy_id,
+                symbol,
+                "long",
+                price,
+                quantity,
+                usdt_amount,
+                stop_price,
             )
 
         if position and position.side == "short":
@@ -2650,7 +1894,7 @@ class ExecutionEngine:
             fees_paid=new_fees,
         )
         self.db.update_position(updated_position)
-        # Ver _execute_demo_buy_to_close_short: devolve-se nocional da perna
+        # Devolve-se nocional da perna
         # + taxa de entrada da perna, nunca position.fees_paid (C4/NF17).
         released_margin = (
             position.quantity * position.avg_entry_price
@@ -2703,42 +1947,38 @@ class ExecutionEngine:
         stop_price: float = 0.0,
     ) -> ExecutionResult:
         """
-        Executa uma venda simulada ou envia uma venda à conta de teste ativa.
+        Executa uma venda simulada ou envia uma venda à conta Futures de teste.
 
         - Com posição LONG aberta: fecha (total ou parcial) o LONG.
-        - Sem posição aberta: recusa (o app não abre shorts).
+        - Sem posição aberta: abre SHORT (simulado ou Futures Demo).
         """
         settings = self.db.load_settings()
         if settings.execution_mode == "demo":
-            if settings.execution_product == "usdm_futures":
-                position = self.db.get_open_position(strategy_id)
-                if position and position.side == "long":
-                    return self._execute_futures_close(
-                        settings,
-                        position,
-                        price,
-                        quantity,
-                        close_position,
-                    )
-                if position and position.side == "short":
-                    return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
-                # Trava do dia: só bloqueia a ABERTURA de short. Fechar um
-                # long aberto (acima) nunca passa por aqui.
-                blocked = self._daily_loss_block(settings)
-                if blocked is not None:
-                    return blocked
-                return self._execute_futures_open(
+            position = self.db.get_open_position(strategy_id)
+            if position and position.side == "long":
+                return self._execute_futures_close(
                     settings,
-                    strategy_id,
-                    symbol,
-                    "short",
+                    position,
                     price,
                     quantity,
-                    None,
-                    stop_price,
+                    close_position,
                 )
-            return self._execute_demo_sell(
-                settings, strategy_id, symbol, price, quantity, close_position, stop_price
+            if position and position.side == "short":
+                return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
+            # Trava do dia: só bloqueia a ABERTURA de short. Fechar um
+            # long aberto (acima) nunca passa por aqui.
+            blocked = self._daily_loss_block(settings)
+            if blocked is not None:
+                return blocked
+            return self._execute_futures_open(
+                settings,
+                strategy_id,
+                symbol,
+                "short",
+                price,
+                quantity,
+                None,
+                stop_price,
             )
 
         position = self.db.get_open_position(strategy_id)
@@ -3124,11 +2364,7 @@ class ExecutionEngine:
             settings = self.db.load_settings()
         except Exception:
             settings = None
-        if (
-            settings is not None
-            and settings.execution_mode == "demo"
-            and settings.execution_product == "usdm_futures"
-        ):
+        if settings is not None and settings.execution_mode == "demo":
             ok, error, new_stop, new_stop_id = self._replace_futures_stop(
                 settings, position, new_stop
             )

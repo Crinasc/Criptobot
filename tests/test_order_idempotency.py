@@ -13,7 +13,6 @@ from unittest.mock import MagicMock
 
 from binance.exceptions import BinanceAPIException
 
-from cryptobot_lab.binance_client import BinanceClient
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine import ExecutionEngine
 from cryptobot_lab.futures_client import BinanceFuturesClient
@@ -26,153 +25,6 @@ def _api_error(code: int, message: str) -> BinanceAPIException:
     response.status_code = 400
     response.text = f'{{"code": {code}, "msg": "{message}"}}'
     return BinanceAPIException(response, 400, response.text)
-
-
-# ==================== cliente Spot falso ====================
-class FakeSpotClient:
-    """Conta Spot Demo em memória, com injeção de falhas de envio."""
-
-    parse_order_fill = staticmethod(BinanceClient.parse_order_fill)
-
-    def __init__(self, price: float = 50000.0, usdt: float = 5000.0):
-        self.price = price
-        self.usdt = usdt
-        self.btc = 0.0
-        self.buy_count = 0
-        self.sell_count = 0
-        self.client_order_ids = []
-        self.executed = {}  # clientOrderId -> ordem (o que a Binance "tem")
-        self.fail_next_place = False  # simula timeout: envio falha
-        self.execute_next_place = True  # ... mas a ordem executou na Binance
-        self.next_status = None  # força o status da próxima ordem
-        self.next_partial_qty = None  # força fill parcial na próxima ordem
-        self.open_orders = []
-
-    def is_configured(self) -> bool:
-        return True
-
-    def get_symbol_filters(self, symbol: str = "BTCUSDT") -> dict:
-        return {
-            "success": True,
-            "data": {
-                "symbol": symbol,
-                "status": "TRADING",
-                "base_asset": "BTC",
-                "quote_asset": "USDT",
-                "step_size": STEP,
-                "min_qty": STEP,
-                "min_notional": 5.0,
-            },
-        }
-
-    def get_balances(self, assets=("USDT", "BTC")) -> dict:
-        data = {
-            "USDT": {"free": self.usdt, "locked": 0.0, "total": self.usdt},
-            "BTC": {"free": self.btc, "locked": 0.0, "total": self.btc},
-        }
-        return {"success": True, "data": {asset: data[asset] for asset in assets}}
-
-    def get_open_orders(self, symbol: str) -> dict:
-        return {"success": True, "orders": list(self.open_orders)}
-
-    def get_order(self, symbol, order_id=None, client_order_id=None) -> dict:
-        order = self.executed.get(client_order_id)
-        if order is None and order_id is not None:
-            order = next(
-                (
-                    item
-                    for item in self.executed.values()
-                    if str(item.get("orderId")) == str(order_id)
-                ),
-                None,
-            )
-        if order is None:
-            return {
-                "success": False,
-                "not_found": True,
-                "message": "Ordem não encontrada na Binance.",
-            }
-        return {"success": True, "order": dict(order)}
-
-    def _build_order(self, number, executed_qty, quote_qty, fee, status, coid):
-        return {
-            "orderId": number,
-            "clientOrderId": coid or f"fake-{number}",
-            "status": status,
-            "executedQty": f"{executed_qty:.8f}",
-            "cummulativeQuoteQty": f"{quote_qty:.8f}",
-            "transactTime": 1_700_000_000_000 + number,
-            "fills": [{"commission": f"{fee:.8f}", "commissionAsset": "BTC"}],
-        }
-
-    def place_market_buy(
-        self, symbol: str, quote_amount: float, new_client_order_id=None
-    ) -> dict:
-        self.buy_count += 1
-        self.client_order_ids.append(new_client_order_id)
-        qty = quote_amount / self.price
-        executed_qty = (
-            self.next_partial_qty if self.next_partial_qty is not None else qty
-        )
-        self.next_partial_qty = None
-        status = self.next_status or "FILLED"
-        self.next_status = None
-        fee = executed_qty * 0.001
-        order = self._build_order(
-            1000 + self.buy_count,
-            executed_qty,
-            executed_qty * self.price,
-            fee,
-            status,
-            new_client_order_id,
-        )
-        if self.fail_next_place:
-            self.fail_next_place = False
-            if self.execute_next_place:
-                self.executed[new_client_order_id] = order
-                self.btc += executed_qty - fee
-                self.usdt -= quote_amount
-            return {"success": False, "message": "timeout simulado"}
-        if status in ("FILLED", "PARTIALLY_FILLED"):
-            self.btc += executed_qty - fee
-            self.usdt -= executed_qty * self.price
-        self.executed[new_client_order_id] = order
-        return {"success": True, "order": order}
-
-    def place_market_sell(
-        self, symbol: str, quantity: float, new_client_order_id=None
-    ) -> dict:
-        self.sell_count += 1
-        self.client_order_ids.append(new_client_order_id)
-        executed_qty = (
-            self.next_partial_qty if self.next_partial_qty is not None else quantity
-        )
-        self.next_partial_qty = None
-        status = self.next_status or "FILLED"
-        self.next_status = None
-        proceeds = executed_qty * self.price
-        fee = proceeds * 0.001
-        order = {
-            "orderId": 2000 + self.sell_count,
-            "clientOrderId": new_client_order_id or f"fake-sell-{self.sell_count}",
-            "status": status,
-            "executedQty": f"{executed_qty:.8f}",
-            "cummulativeQuoteQty": f"{proceeds:.8f}",
-            "transactTime": 1_700_000_100_000 + self.sell_count,
-            "fills": [{"commission": f"{fee:.8f}", "commissionAsset": "USDT"}],
-        }
-        if self.fail_next_place:
-            self.fail_next_place = False
-            if self.execute_next_place:
-                self.executed[new_client_order_id] = order
-                self.btc -= executed_qty
-                self.usdt += proceeds - fee
-            return {"success": False, "message": "timeout simulado"}
-        if status in ("FILLED", "PARTIALLY_FILLED"):
-            self.btc -= executed_qty
-            self.usdt += proceeds - fee
-        self.executed[new_client_order_id] = order
-        return {"success": True, "order": order}
 
 
 # ==================== cliente Futures falso ====================
@@ -326,98 +178,12 @@ class IdempotencyTests(unittest.TestCase):
         self.db = Database(Path(self.temp_dir.name) / "idem.db")
         self.db.initialize()
 
-    # ---------- Spot ----------
-    def _spot_engine(self):
-        self.spot = FakeSpotClient()
-        engine = ExecutionEngine(self.db, demo_client_factory=lambda s: self.spot)
-        self.db.set_execution_mode("demo")
-        return engine
-
     def test_new_client_order_id_format_is_unique(self):
         ids = {ExecutionEngine._new_client_order_id() for _ in range(100)}
         self.assertEqual(len(ids), 100)
         for value in ids:
             self.assertRegex(value, r"^nxb[0-9a-f]{32}$")
             self.assertEqual(len(value), 35)
-
-    def test_spot_buy_and_sell_send_unique_client_order_ids(self):
-        engine = self._spot_engine()
-        engine.execute_buy(
-            "strat_a", "BTCUSDT", 50000.0, usdt_amount=100.0, stop_price=49000.0
-        )
-        engine.execute_buy(
-            "strat_b", "BTCUSDT", 50000.0, usdt_amount=100.0, stop_price=49000.0
-        )
-        engine.execute_sell("strat_a", "BTCUSDT", 50000.0, close_position=True)
-
-        self.assertEqual(len(self.spot.client_order_ids), 3)
-        self.assertEqual(len(set(self.spot.client_order_ids)), 3)
-        for value in self.spot.client_order_ids:
-            self.assertTrue(value.startswith("nxb"))
-
-    def test_spot_partial_fill_records_only_executed_qty(self):
-        engine = self._spot_engine()
-        self.spot.next_partial_qty = 0.001  # pediu 0.002, executou metade
-
-        result = engine.execute_buy(
-            "strat_a", "BTCUSDT", 50000.0, usdt_amount=100.0, stop_price=49000.0
-        )
-
-        self.assertTrue(result.success, result.message)
-        position = self.db.get_open_position("strat_a")
-        # 0.001 executado - taxa 0.1% em BTC = 0.000999, no step => 0.00099.
-        self.assertAlmostEqual(position.quantity, 0.00099, places=8)
-        trades = self.db.get_all_trades()
-        self.assertEqual(len(trades), 1)
-        self.assertAlmostEqual(trades[0].quantity, 0.00099, places=8)
-
-    def test_spot_timeout_after_execution_recovers_without_duplicate_order(self):
-        engine = self._spot_engine()
-        self.spot.fail_next_place = True  # timeout, mas a ordem executou
-
-        result = engine.execute_buy(
-            "strat_a", "BTCUSDT", 50000.0, usdt_amount=100.0, stop_price=49000.0
-        )
-
-        self.assertTrue(result.success, result.message)
-        self.assertIsNotNone(self.db.get_open_position("strat_a"))
-        self.assertEqual(self.spot.buy_count, 1)  # nenhuma segunda ordem
-
-    def test_spot_timeout_without_execution_opens_nothing(self):
-        engine = self._spot_engine()
-        self.spot.fail_next_place = True
-        self.spot.execute_next_place = False  # falhou sem executar
-
-        result = engine.execute_buy(
-            "strat_a", "BTCUSDT", 50000.0, usdt_amount=100.0, stop_price=49000.0
-        )
-
-        self.assertFalse(result.success)
-        self.assertIsNone(self.db.get_open_position("strat_a"))
-        self.assertEqual(self.spot.buy_count, 1)
-
-    def test_spot_new_order_with_zero_fill_opens_nothing(self):
-        engine = self._spot_engine()
-        self.spot.next_status = "NEW"
-
-        result = engine.execute_buy(
-            "strat_a", "BTCUSDT", 50000.0, usdt_amount=100.0, stop_price=49000.0
-        )
-
-        self.assertFalse(result.success)
-        self.assertIsNone(self.db.get_open_position("strat_a"))
-
-    def test_spot_reconcile_only_alerts_on_orphan_balance_and_open_orders(self):
-        engine = self._spot_engine()
-        self.spot.btc = 0.5  # saldo sem posição local
-        self.spot.open_orders = [{"orderId": 42, "symbol": "BTCUSDT"}]
-
-        summary = engine.reconcile_spot_startup()
-
-        self.assertTrue(summary["alerts"])
-        self.assertEqual(self.db.get_all_positions(), [])
-        self.assertEqual(self.spot.buy_count, 0)
-        self.assertEqual(self.spot.sell_count, 0)
 
     # ---------- Futures ----------
     def _futures_engine(self):
@@ -677,39 +443,6 @@ class IdempotencyTests(unittest.TestCase):
 
 
 class ClientGetOrderTests(unittest.TestCase):
-    def test_spot_get_order_returns_order_by_client_id(self):
-        factory = MagicMock()
-        sdk = factory.return_value
-        sdk.timestamp_offset = 0
-        sdk.get_server_time.return_value = {"serverTime": 1_700_000_000_000}
-        sdk.get_order.return_value = {
-            "orderId": 7,
-            "clientOrderId": "nxbabc",
-            "status": "FILLED",
-        }
-
-        client = BinanceClient(Settings("k" * 25, "s" * 25), client_factory=factory)
-        result = client.get_order("BTCUSDT", client_order_id="nxbabc")
-
-        self.assertTrue(result["success"])
-        self.assertEqual(result["order"]["orderId"], 7)
-        kwargs = sdk.get_order.call_args.kwargs
-        self.assertEqual(kwargs["symbol"], "BTCUSDT")
-        self.assertEqual(kwargs["origClientOrderId"], "nxbabc")
-
-    def test_spot_get_order_not_found_returns_not_found_flag(self):
-        factory = MagicMock()
-        sdk = factory.return_value
-        sdk.timestamp_offset = 0
-        sdk.get_server_time.return_value = {"serverTime": 1_700_000_000_000}
-        sdk.get_order.side_effect = _api_error(-2013, "Order does not exist.")
-
-        client = BinanceClient(Settings("k" * 25, "s" * 25), client_factory=factory)
-        result = client.get_order("BTCUSDT", client_order_id="nxbmissing")
-
-        self.assertFalse(result["success"])
-        self.assertTrue(result["not_found"])
-
     def test_futures_get_order_returns_order(self):
         factory = MagicMock()
         sdk = factory.return_value
