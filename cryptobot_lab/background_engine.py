@@ -946,10 +946,6 @@ class BackgroundEngine:
             }
 
     # ==================== CONTROLE EXTERNO ====================
-    def force_candle_check(self):
-        """Força verificação de candle (útil para testes)."""
-        self._check_and_process_candle()
-
     def reload_strategies(self):
         """Relê o banco e aplica ativações/desativações imediatamente."""
         self._sync_strategies()

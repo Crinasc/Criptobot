@@ -167,7 +167,6 @@ class Position:
     avg_entry_price: float = 0.0
     current_price: float = 0.0
     stop_price: float = 0.0
-    take_profit_price: float = 0.0
     strategy_id: str = ""
     status: str = "open"  # "open", "closed", "stopped"
     opened_at: str = ""
@@ -256,9 +255,6 @@ class Database:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                    workspace_name TEXT NOT NULL DEFAULT 'CryptoBot Lab',
-                    display_currency TEXT NOT NULL DEFAULT 'BRL',
-                    history_limit INTEGER NOT NULL DEFAULT 100,
                     binance_api_key TEXT NOT NULL DEFAULT '',
                     binance_api_secret TEXT NOT NULL DEFAULT '',
                     binance_connected INTEGER NOT NULL DEFAULT 0,
@@ -339,10 +335,9 @@ class Database:
             # A linha de settings precisa existir antes do seed das estratégias.
             connection.execute(
                 """INSERT OR IGNORE INTO settings
-                   (id, workspace_name, display_currency, history_limit,
-                    binance_api_key, binance_api_secret, binance_connected,
+                   (id, binance_api_key, binance_api_secret, binance_connected,
                     binance_last_checked_at, binance_environment)
-                   VALUES (1, 'CryptoBot Lab', 'BRL', 100, '', '', 0, '', 'demo')"""
+                   VALUES (1, '', '', 0, '', 'demo')"""
             )
 
             # Migração única para o Binance Demo: não limpa chaves Testnet existentes.
@@ -387,7 +382,6 @@ class Database:
                     avg_entry_price REAL NOT NULL DEFAULT 0.0,
                     current_price REAL NOT NULL DEFAULT 0.0,
                     stop_price REAL NOT NULL DEFAULT 0.0,
-                    take_profit_price REAL NOT NULL DEFAULT 0.0,
                     strategy_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'open',
                     opened_at TEXT NOT NULL DEFAULT '',
@@ -869,9 +863,9 @@ class Database:
                 cursor = connection.execute(
                     """INSERT INTO positions
                        (symbol, side, quantity, entry_price, avg_entry_price, current_price,
-                        stop_price, take_profit_price, strategy_id, status, opened_at, closed_at,
+                        stop_price, strategy_id, status, opened_at, closed_at,
                         realized_pnl, fees_paid, exchange_stop_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         position.symbol,
                         position.side,
@@ -880,7 +874,6 @@ class Database:
                         position.avg_entry_price,
                         position.current_price,
                         position.stop_price,
-                        position.take_profit_price,
                         position.strategy_id,
                         position.status,
                         now,
@@ -914,7 +907,6 @@ class Database:
                        avg_entry_price = ?,
                        current_price = ?,
                        stop_price = ?,
-                       take_profit_price = ?,
                        strategy_id = ?,
                        status = ?,
                        opened_at = ?,
@@ -931,7 +923,6 @@ class Database:
                     position.avg_entry_price,
                     position.current_price,
                     position.stop_price,
-                    position.take_profit_price,
                     position.strategy_id,
                     position.status,
                     position.opened_at,
@@ -957,7 +948,6 @@ class Database:
             avg_entry_price=row["avg_entry_price"],
             current_price=row["current_price"],
             stop_price=row["stop_price"],
-            take_profit_price=row["take_profit_price"],
             strategy_id=row["strategy_id"],
             status=row["status"],
             opened_at=row["opened_at"],
@@ -993,23 +983,6 @@ class Database:
                     (symbol,),
                 ).fetchone()
         return row is not None
-
-    def close_all_open_positions(self) -> int:
-        """Encerra localmente todas as posições abertas (sem enviar ordens)."""
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        with self.connection() as connection:
-            cursor = connection.execute(
-                "UPDATE positions SET status = 'closed', quantity = 0.0, closed_at = ? "
-                "WHERE status = 'open'",
-                (now,),
-            )
-            if cursor.rowcount:
-                self._event(
-                    connection,
-                    "Posição",
-                    f"{cursor.rowcount} posição(ões) encerrada(s) localmente para troca de modo.",
-                )
-            return cursor.rowcount
 
     def get_position(self, position_id: int) -> Position | None:
         with self.connection() as connection:

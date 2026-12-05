@@ -287,10 +287,6 @@ class FakeFuturesClient:
         self.calls.append(("configure", symbol, leverage))
         return {"success": True}
 
-    def cancel_all_algo_orders(self, symbol):
-        self.calls.append(("cancel_all", symbol))
-        return {"success": True}
-
     def place_market_order(self, symbol, side, quantity, reduce_only=False, new_client_order_id=None):
         self.calls.append(("market", side, quantity, reduce_only, new_client_order_id))
         order_id = self._next_order

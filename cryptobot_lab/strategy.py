@@ -116,10 +116,6 @@ class StrategyBase(ABC):
         self._had_position = current is not None
         return current
 
-    def save_state(self) -> None:
-        if self.position:
-            self.db.update_position(self.position)
-
     def notify_stop_out(self, side: str, timestamp: int = 0) -> None:
         """Registra que o stop encerrou a posição, habilitando reversão confirmada."""
         self._stop_out_side = side

@@ -68,40 +68,6 @@ class SimulatedWalletManager:
         trades = self.db.get_trades_for_position(position.id)
         return pnl - remaining_entry_cost(position, trades)
 
-    def update_equity(self, current_prices: dict[str, float] | float) -> DBWallet:
-        """Atualiza patrimônio total com base nas posições abertas."""
-        wallet = self.db.load_wallet()
-        positions = [p for p in self.db.get_all_positions() if p.status == "open"]
-
-        unrealized = sum(
-            self._unrealized_for(
-                position,
-                (
-                    current_prices.get(position.symbol, position.current_price)
-                    if isinstance(current_prices, dict)
-                    else (
-                        current_prices
-                        if position.symbol == "BTCUSDT"
-                        else position.current_price
-                    )
-                ),
-            )
-            for position in positions
-        )
-        total_equity = wallet.available_balance + wallet.invested_capital + unrealized
-
-        updated = DBWallet(
-            initial_capital=wallet.initial_capital,
-            available_balance=wallet.available_balance,
-            invested_capital=wallet.invested_capital,
-            total_equity=total_equity,
-            realized_pnl=wallet.realized_pnl,
-            unrealized_pnl=unrealized,
-            updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        )
-        self.db.save_wallet(updated)
-        return updated
-
     def can_open_position(self, required_margin: float) -> tuple[bool, str]:
         """Verifica se há saldo suficiente para abrir posição."""
         wallet = self.db.load_wallet()
@@ -201,14 +167,6 @@ class ExecutionEngine:
         self.cost_calculator_factory = cost_calculator_factory
         self.futures_client_factory = futures_client_factory
         self.logger = logging.getLogger("cryptobot_lab.engine")
-
-    @staticmethod
-    def _environment_label(settings) -> str:
-        return (
-            "Binance Demo"
-            if settings.binance_environment == "demo"
-            else "Binance Testnet"
-        )
 
     def _daily_loss_block(self, settings) -> ExecutionResult | None:
         """Bloqueio de NOVAS entradas quando o limite de perda do dia bateu.
@@ -1005,7 +963,6 @@ class ExecutionEngine:
             avg_entry_price=entry_price,
             current_price=current_price,
             stop_price=stop_price,
-            take_profit_price=0.0,
             strategy_id="binance",
             status="open",
             opened_at=opened_at,
@@ -1272,7 +1229,6 @@ class ExecutionEngine:
             avg_entry_price=fill["avg_price"],
             current_price=fill["avg_price"],
             stop_price=stop_price,
-            take_profit_price=0.0,
             strategy_id=strategy_id,
             status="open",
             opened_at=now,
@@ -1566,7 +1522,6 @@ class ExecutionEngine:
             avg_entry_price=fill["avg_price"],
             current_price=fill["avg_price"],
             stop_price=stop_price,
-            take_profit_price=0.0,
             strategy_id=strategy_id,
             status="open",
             opened_at=now,
@@ -1802,7 +1757,6 @@ class ExecutionEngine:
             avg_entry_price=position.avg_entry_price,
             current_price=avg_price,
             stop_price=position.stop_price,
-            take_profit_price=position.take_profit_price,
             strategy_id=position.strategy_id,
             status="closed" if remaining <= 0 else "open",
             opened_at=position.opened_at,
@@ -2003,7 +1957,6 @@ class ExecutionEngine:
             avg_entry_price=price,
             current_price=price,
             stop_price=stop_price,
-            take_profit_price=0.0,
             strategy_id=strategy_id,
             status="open",
             opened_at=now,
@@ -2107,7 +2060,6 @@ class ExecutionEngine:
             avg_entry_price=position.avg_entry_price,
             current_price=price,
             stop_price=position.stop_price,
-            take_profit_price=position.take_profit_price,
             strategy_id=position.strategy_id,
             status="closed" if remaining <= 0 else "open",
             opened_at=position.opened_at,
@@ -2297,7 +2249,6 @@ class ExecutionEngine:
             avg_entry_price=price,
             current_price=price,
             stop_price=stop_price,
-            take_profit_price=0.0,
             strategy_id=strategy_id,
             status="open",
             opened_at=now,
@@ -2396,7 +2347,6 @@ class ExecutionEngine:
                 avg_entry_price=position.avg_entry_price,
                 current_price=price,
                 stop_price=position.stop_price,
-                take_profit_price=position.take_profit_price,
                 strategy_id=position.strategy_id,
                 status="closed",
                 opened_at=position.opened_at,
@@ -2424,7 +2374,6 @@ class ExecutionEngine:
                 avg_entry_price=position.avg_entry_price,
                 current_price=position.current_price,
                 stop_price=position.stop_price,
-                take_profit_price=position.take_profit_price,
                 strategy_id=position.strategy_id,
                 status="open",
                 opened_at=position.opened_at,
@@ -2497,17 +2446,6 @@ class ExecutionEngine:
         self.wallet_manager.update_unrealized_pnl(unrealized)
 
         return updated
-
-    def check_stop_loss(self, strategy_id: str, current_price: float) -> bool:
-        """Verifica se stop loss foi atingido."""
-        position = self.db.get_open_position(strategy_id)
-        if not position or position.stop_price <= 0:
-            return False
-        
-        if position.side == "long":
-            return current_price <= position.stop_price
-        else:
-            return current_price >= position.stop_price
 
     def _replace_futures_stop(
         self, settings, position: Position, new_stop: float

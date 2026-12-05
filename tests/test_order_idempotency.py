@@ -74,10 +74,6 @@ class FakeFuturesClient:
         self.calls.append(("configure", symbol, leverage))
         return {"success": True}
 
-    def cancel_all_algo_orders(self, symbol):
-        self.calls.append(("cancel_all", symbol))
-        return {"success": True}
-
     def cancel_algo_order(self, symbol, algo_id):
         self.calls.append(("cancel_stop", symbol, str(algo_id)))
         if self.cancel_failures_remaining > 0:
