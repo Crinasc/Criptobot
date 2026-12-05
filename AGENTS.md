@@ -2,6 +2,12 @@
 
 App local Streamlit + motor de trading. Código e respostas ao usuário em português. Não há linter, typecheck nem pytest configurados: a suíte é `unittest`.
 
+## Estado atual (pós-PRs #2 e #3, main `6e0849ef`)
+
+- O projeto é **só Futures (USD-M)**: todo o código Spot foi removido (PR #2). Não existe mais produto Spot, tela Spot nem cliente Spot.
+- Os 5 achados críticos da auditoria foram corrigidos (PR #3): expiração da direção do 15m após 30 min (2 candles) sem candle novo (NF5); trava contra dois motores na mesma base (`engine.lock`) + índice único de posição aberta (B4.5/C10); stop com `clientAlgoId` único e reconciliação de stops órfãos (N1/S2.3); retry com espera para erros 429/-1003/timeout da Binance, até 3 tentativas (B4.1/I10); posição importada sem stop bloqueia novas entradas no símbolo, sem criar stop automático (S2.6).
+- Limite de perda do dia (`cryptobot_lab/daily_loss.py`): limite = maior entre 2% do patrimônio total e 50% do lucro já feito no dia (UTC); quando bate, sem novas entradas no dia, posições abertas seguem protegidas pelo stop.
+
 ## Comandos
 
 Use o interpretador do venv, não o `python` global:
@@ -23,7 +29,7 @@ Use o interpretador do venv, não o `python` global:
 ## Conta Binance
 
 - Ambiente ativo é `settings.binance_environment` (`demo` ou `testnet`). Cada um tem chaves próprias. Sync automático só roda em conta validada: `futures_connected`, chaves e `futures_last_checked_at` preenchidos. O robô opera só em USD-M Futures (`settings.execution_product` é sempre `usdm_futures`; bancos antigos com `spot` são migrados em `initialize()`).
-- No Demo, a chave do Demo vale para o Futures (`effective_futures_api_key` faz o fallback para `binance_api_key`); no Testnet, o Futures usa `futures_api_key/secret` próprios. As chaves Testnet Spot (`binance_testnet_*`) são legado sem uso.
+- No Demo, a chave do Demo vale para o Futures (`effective_futures_api_key` faz o fallback para `binance_api_key`); no Testnet, o Futures usa `futures_api_key/secret` próprios. As chaves Testnet Spot (`binance_testnet_*`) são legado morto e **não são necessárias para nada** — os campos só continuam no banco para não quebrar bancos antigos (ver comentário em `cryptobot_lab/database.py`).
 - No Futures, o cliente usa `demo=True` (base `https://demo-fapi.binance.com/fapi`) no Demo ou `testnet=True` no Testnet, configura One-way + Isolated + 1× e envia `STOP_MARKET` via `futures_create_algo_order` com `triggerPrice` e `closePosition=true`.
 - A sincronização é uma thread de fundo (`start_auto_sync`). A página não consulta a Binance nem mostra spinner. O cache fica em `cryptobot.sqlite3.sync.json`, ao lado do banco. Saldo: TTL 15s, polling 10s. Histórico: 120s. Dashboard/Transações usam `st.fragment(run_every=15)`.
 - Saldo exibido vem de `get_account_overview` do cliente Futures (patrimônio = carteira + P&L aberto; disponível e margem em uso). A carteira local só aparece se não houver snapshot.
