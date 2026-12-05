@@ -1,12 +1,15 @@
 """Persistência SQLite local para configurações da integração Binance USD-M Futures Demo."""
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -402,6 +405,43 @@ class Database:
                 connection.execute(
                     "ALTER TABLE positions ADD COLUMN exchange_stop_id TEXT NOT NULL DEFAULT ''"
                 )
+
+            # Índice único parcial: no máximo UMA posição aberta por
+            # estratégia (C10). Banco antigo com duplicata NÃO quebra a
+            # inicialização: registra o problema (log + evento) e só
+            # cria o índice quando estiver limpo.
+            duplicates = connection.execute(
+                "SELECT strategy_id, COUNT(*) AS total FROM positions "
+                "WHERE status = 'open' GROUP BY strategy_id HAVING total > 1"
+            ).fetchall()
+            if duplicates:
+                detail = ", ".join(
+                    f"{row['strategy_id']} ({row['total']})" for row in duplicates
+                )
+                message = (
+                    "Banco com mais de uma posição aberta para a mesma "
+                    f"estratégia ({detail}); o índice único de posição "
+                    "aberta NÃO foi criado. Feche as duplicatas "
+                    "manualmente para ativar a proteção."
+                )
+                logger.warning(message)
+                self._event(connection, "Sistema", message)
+            else:
+                try:
+                    connection.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "idx_positions_open_per_strategy "
+                        "ON positions(strategy_id) WHERE status = 'open'"
+                    )
+                except sqlite3.IntegrityError:
+                    message = (
+                        "Não foi possível criar o índice único de posição "
+                        "aberta por estratégia (duplicata no banco); a "
+                        "proteção ficará inativa até as duplicatas serem "
+                        "resolvidas."
+                    )
+                    logger.warning(message)
+                    self._event(connection, "Sistema", message)
 
             # Histórico de trades
             connection.execute("""
@@ -825,30 +865,40 @@ class Database:
         position.validate()
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self.connection() as connection:
-            cursor = connection.execute(
-                """INSERT INTO positions
-                   (symbol, side, quantity, entry_price, avg_entry_price, current_price,
-                    stop_price, take_profit_price, strategy_id, status, opened_at, closed_at,
-                    realized_pnl, fees_paid, exchange_stop_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    position.symbol,
-                    position.side,
-                    position.quantity,
-                    position.entry_price,
-                    position.avg_entry_price,
-                    position.current_price,
-                    position.stop_price,
-                    position.take_profit_price,
-                    position.strategy_id,
-                    position.status,
-                    now,
-                    position.closed_at,
-                    position.realized_pnl,
-                    position.fees_paid,
-                    position.exchange_stop_id,
-                ),
-            )
+            try:
+                cursor = connection.execute(
+                    """INSERT INTO positions
+                       (symbol, side, quantity, entry_price, avg_entry_price, current_price,
+                        stop_price, take_profit_price, strategy_id, status, opened_at, closed_at,
+                        realized_pnl, fees_paid, exchange_stop_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        position.symbol,
+                        position.side,
+                        position.quantity,
+                        position.entry_price,
+                        position.avg_entry_price,
+                        position.current_price,
+                        position.stop_price,
+                        position.take_profit_price,
+                        position.strategy_id,
+                        position.status,
+                        now,
+                        position.closed_at,
+                        position.realized_pnl,
+                        position.fees_paid,
+                        position.exchange_stop_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                # Índice único parcial (C10): já existe posição aberta
+                # para esta estratégia. Erro claro, sem criar duplicata.
+                raise ValueError(
+                    "Já existe uma posição aberta para a estratégia "
+                    f"'{position.strategy_id}' ({position.symbol}); a "
+                    "segunda posição não foi criada. Feche a posição "
+                    "aberta antes de abrir outra."
+                ) from exc
             self._event(connection, "Posição", f"Nova posição {position.side} {position.symbol} aberta.")
             return cursor.lastrowid
 

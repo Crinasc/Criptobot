@@ -120,7 +120,9 @@ class FakeFuturesCloseClient:
     def get_order(self, symbol, order_id=None, client_order_id=None) -> dict:
         return {"success": False, "not_found": True, "message": "Sem consulta."}
 
-    def place_stop_market(self, symbol, side, stop_price, close_position=True):
+    def place_stop_market(
+        self, symbol, side, stop_price, close_position=True, client_algo_id=None
+    ):
         return {"success": True, "order": {"algoId": 5}}
 
     def cancel_algo_order(self, symbol, algo_id):

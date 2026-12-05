@@ -5,6 +5,7 @@ vendido no Futures Demo, com stop de proteção enviado à corretora como
 ordem condicional STOP_MARKET.
 """
 
+import threading
 import time
 from typing import Any, Callable
 
@@ -17,6 +18,46 @@ from cryptobot_lab.database import Settings
 # A Binance aceita no máximo 60000 ms para tolerar oscilações do relógio local.
 RECV_WINDOW_MS = 60000
 TIME_SYNC_INTERVAL_S = 60
+
+# Retry com espera crescente para erros transitórios da Binance (B4.1/I10):
+# no máximo 3 tentativas no total; a espera antes da 2ª é 1s e antes da
+# 3ª é 2s (a escada continua com 4s caso o limite seja ampliado). Só
+# retenta 429/-1003 e timeout/erro de rede; erro de verdade (-2010 saldo
+# insuficiente, -1013 ordem inválida etc.) falha na hora, sem retentar.
+MAX_SIGNED_ATTEMPTS = 3
+SIGNED_RETRY_DELAYS_S = (1.0, 2.0, 4.0)
+# Códigos de erro transitórios da Binance que valem uma nova tentativa.
+RETRYABLE_API_CODES = frozenset({-1003})
+
+# Cache de filtros compartilhado por símbolo entre instâncias (I10):
+# validade de 1h, com trava de thread. O motor cria um cliente novo a
+# cada execução; sem o cache compartilhado, cada um buscava as regras
+# do par na rede e o cache nascia vazio toda vez.
+FILTERS_CACHE_TTL_S = 3600.0
+_filters_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_filters_cache_lock = threading.Lock()
+
+
+def clear_filters_cache() -> None:
+    """Limpa o cache compartilhado de filtros (usado nos testes)."""
+    with _filters_cache_lock:
+        _filters_cache.clear()
+
+
+def _cached_filters(symbol: str) -> dict[str, Any] | None:
+    with _filters_cache_lock:
+        entry = _filters_cache.get(symbol)
+    if entry is None:
+        return None
+    cached_at, data = entry
+    if time.monotonic() - cached_at > FILTERS_CACHE_TTL_S:
+        return None
+    return data
+
+
+def _store_filters(symbol: str, data: dict[str, Any]) -> None:
+    with _filters_cache_lock:
+        _filters_cache[symbol] = (time.monotonic(), data)
 
 
 class BinanceFuturesClient:
@@ -32,11 +73,13 @@ class BinanceFuturesClient:
         settings: Settings,
         client_factory: Callable[..., Any] = Client,
         timeout: int = 20,
+        sleep: Callable[[float], None] | None = None,
     ):
         self.settings = settings
         self.client = None
         self._last_time_sync = 0.0
-        self._exchange_filters: dict[str, dict[str, Any]] = {}
+        # Espera entre retentativas (injetável para os testes não demorarem).
+        self._sleep = sleep or time.sleep
         if self.is_configured():
             environment_kwargs = (
                 {"demo": True}
@@ -79,15 +122,47 @@ class BinanceFuturesClient:
             pass
         return self.client.timestamp_offset
 
+    @staticmethod
+    def _is_retryable_api_error(exc: BinanceAPIException) -> bool:
+        """True só para erro transitório: 429 ou -1003 (muitas requisições)."""
+        if exc.code in RETRYABLE_API_CODES:
+            return True
+        return getattr(exc, "status_code", None) == 429
+
     def _signed_request(self, func: Callable[..., Any], **kwargs: Any) -> Any:
+        """Chamada assinada com retry e espera crescente (B4.1/I10).
+
+        - Erro de relógio (-1021): sincroniza e tenta de novo na hora
+          (comportamento anterior, uma vez só).
+        - 429/-1003 e timeout/erro de rede: espera 1s, depois 2s, no
+          máximo 3 tentativas no total.
+        - Qualquer outro erro da Binance (-2010, -1013 etc.): falha na
+          hora, sem retentar.
+        """
         self.sync_time()
-        try:
-            return func(recvWindow=RECV_WINDOW_MS, **kwargs)
-        except BinanceAPIException as exc:
-            if exc.code != -1021:
+        time_synced = False
+        for attempt in range(MAX_SIGNED_ATTEMPTS):
+            try:
+                return func(recvWindow=RECV_WINDOW_MS, **kwargs)
+            except BinanceAPIException as exc:
+                if exc.code == -1021 and not time_synced:
+                    time_synced = True
+                    self.sync_time(force=True)
+                    if attempt + 1 < MAX_SIGNED_ATTEMPTS:
+                        continue
+                    raise
+                if (
+                    self._is_retryable_api_error(exc)
+                    and attempt + 1 < MAX_SIGNED_ATTEMPTS
+                ):
+                    self._sleep(SIGNED_RETRY_DELAYS_S[attempt])
+                    continue
                 raise
-            self.sync_time(force=True)
-            return func(recvWindow=RECV_WINDOW_MS, **kwargs)
+            except (BinanceRequestException, TimeoutError, ConnectionError):
+                if attempt + 1 < MAX_SIGNED_ATTEMPTS:
+                    self._sleep(SIGNED_RETRY_DELAYS_S[attempt])
+                    continue
+                raise
 
     @staticmethod
     def _error_result(exc: Exception, action: str) -> dict[str, Any]:
@@ -462,8 +537,16 @@ class BinanceFuturesClient:
 
     # ---------- regras do símbolo ----------
     def get_symbol_filters(self, symbol: str) -> dict[str, Any]:
-        if symbol in self._exchange_filters:
-            return {"success": True, "data": self._exchange_filters[symbol]}
+        """Regras do par, do cache compartilhado por símbolo (I10).
+
+        O cache vive no módulo (não na instância): o motor cria um
+        cliente novo a cada execução, e o segundo reaproveita as regras
+        buscadas pelo primeiro por até 1h. Cache vencido é buscado de
+        novo; falha de rede não apaga o que estava guardado.
+        """
+        cached = _cached_filters(symbol)
+        if cached is not None:
+            return {"success": True, "data": cached}
         try:
             info = self.client.futures_exchange_info()
         except Exception as exc:
@@ -492,7 +575,7 @@ class BinanceFuturesClient:
                 "tick_size": float(price_filter.get("tickSize", "0.01")),
                 "min_notional": float(min_notional.get("notional", "0")),
             }
-            self._exchange_filters[symbol] = data
+            _store_filters(symbol, data)
             return {"success": True, "data": data}
         return {"success": False, "message": f"Par {symbol} não encontrado no Futures."}
 
@@ -564,8 +647,17 @@ class BinanceFuturesClient:
         side: str,
         stop_price: float,
         close_position: bool = True,
+        client_algo_id: str | None = None,
     ) -> dict[str, Any]:
-        """Cria STOP_MARKET de proteção. closePosition fecha a posição inteira."""
+        """Cria STOP_MARKET de proteção. closePosition fecha a posição inteira.
+
+        ``client_algo_id`` é o id único do stop na Binance (clientAlgoId):
+        a mesma tentativa de stop reusa o mesmo id, para a retentativa
+        não criar um segundo stop quando a resposta da primeira se
+        perdeu. A API de algo orders NÃO aceita newClientOrderId — o
+        campo dela é clientAlgoId (python-binance 1.0.37); sem ele, o
+        SDK gera um id aleatório por chamada.
+        """
         if not self.is_configured():
             return {"success": False, "message": "Chaves da API Futures não configuradas."}
         params: dict[str, Any] = {
@@ -579,6 +671,8 @@ class BinanceFuturesClient:
         }
         if close_position:
             params["closePosition"] = "true"
+        if client_algo_id:
+            params["clientAlgoId"] = client_algo_id
         try:
             order = self._signed_request(
                 self.client.futures_create_algo_order, **params

@@ -60,6 +60,7 @@ class FakeFuturesClient:
         self.binance_update_time = 1_700_000_000_000
         self.free_usdt = 10000.0
         self.open_stops = []  # [{"algoId": int, "triggerPrice": float}]
+        self.fail_cancel_ids = set()  # algoIds cujo cancelamento falha
 
     def is_configured(self):
         return True
@@ -91,6 +92,8 @@ class FakeFuturesClient:
 
     def cancel_algo_order(self, symbol, algo_id):
         self.calls.append(("cancel_stop", symbol, str(algo_id)))
+        if str(algo_id) in {str(item) for item in self.fail_cancel_ids}:
+            return {"success": False, "message": "cancelamento recusado"}
         self.open_stops = [
             item for item in self.open_stops if str(item.get("algoId")) != str(algo_id)
         ]
@@ -182,13 +185,21 @@ class FakeFuturesClient:
         self.executed[new_client_order_id] = order
         return {"success": True, "order": order}
 
-    def place_stop_market(self, symbol, side, stop_price, close_position=True):
+    def place_stop_market(
+        self, symbol, side, stop_price, close_position=True, client_algo_id=None
+    ):
         self.calls.append(("stop", side, stop_price, close_position))
         if self.fail_stop:
             return {"success": False, "message": "stop recusado"}
         stop_id = self._next_stop
         self._next_stop += 1
-        self.open_stops.append({"algoId": stop_id, "triggerPrice": stop_price})
+        self.open_stops.append(
+            {
+                "algoId": stop_id,
+                "triggerPrice": stop_price,
+                "clientAlgoId": client_algo_id,
+            }
+        )
         return {"success": True, "order": {"algoId": stop_id}}
 
 
@@ -429,6 +440,191 @@ class BinanceTruthTests(unittest.TestCase):
         trade = self.db.get_all_trades()[0]
         self.assertEqual(trade.cost_breakdown["source"], "binance")
         self.assertTrue(trade.cost_breakdown["external"])
+
+    # ---------- 2e. stop órfão (S2.3) ----------
+    def test_reconcile_cancels_orphan_stop_and_keeps_local_one(self):
+        engine = self._futures_engine()
+        result = engine.execute_buy(
+            "strat_a", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(self.db.get_open_position("strat_a").exchange_stop_id, "100")
+        self.futures.binance_position_amt = 0.01
+        # Dois stops abertos: o 100 é o da posição local; o 101 é órfão
+        # (ex.: retry antigo que criou um segundo stop).
+        self.futures.open_stops.append({"algoId": 101, "triggerPrice": 49500.0})
+        stops_before = len([c for c in self.futures.calls if c[0] == "stop"])
+
+        summary = engine.reconcile_futures_positions()
+
+        self.assertEqual(
+            summary["orphan_stops_cancelled"],
+            [{"symbol": "BTCUSDT", "stop_id": "101"}],
+        )
+        self.assertEqual(summary["orphan_stops_pending"], [])
+        self.assertIn(
+            ("cancel_stop", "BTCUSDT", "101"), self.futures.calls
+        )
+        self.assertNotIn(
+            ("cancel_stop", "BTCUSDT", "100"), self.futures.calls
+        )
+        self.assertEqual(
+            [stop["algoId"] for stop in self.futures.open_stops], [100]
+        )
+        self.assertEqual(self.db.get_open_position("strat_a").exchange_stop_id, "100")
+        self.assertTrue(
+            any("órfão" in text for text in _event_texts(self.db))
+        )
+        # Nenhum stop novo foi criado na reconciliação.
+        stops_after = len([c for c in self.futures.calls if c[0] == "stop"])
+        self.assertEqual(stops_after, stops_before)
+
+    def test_reconcile_orphan_cancel_failure_is_recorded_as_pending(self):
+        engine = self._futures_engine()
+        result = engine.execute_buy(
+            "strat_a", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertTrue(result.success, result.message)
+        self.futures.binance_position_amt = 0.01
+        self.futures.open_stops.append({"algoId": 101, "triggerPrice": 49500.0})
+        self.futures.fail_cancel_ids = {"101"}
+        stops_before = len([c for c in self.futures.calls if c[0] == "stop"])
+
+        summary = engine.reconcile_futures_positions()
+
+        self.assertEqual(summary["orphan_stops_cancelled"], [])
+        self.assertEqual(
+            summary["orphan_stops_pending"],
+            [{"symbol": "BTCUSDT", "stop_id": "101"}],
+        )
+        self.assertTrue(
+            any(
+                "órfão" in text and "NÃO pôde ser cancelado" in text
+                for text in _event_texts(self.db)
+            )
+        )
+        stops_after = len([c for c in self.futures.calls if c[0] == "stop"])
+        self.assertEqual(stops_after, stops_before)
+
+    def test_reconcile_does_not_cancel_without_known_local_stop(self):
+        engine = self._futures_engine()
+        result = engine.execute_buy(
+            "strat_a", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertTrue(result.success, result.message)
+        self.futures.binance_position_amt = 0.01
+        # O stop local (100) não está entre os abertos: não dá para saber
+        # qual dos dois (201, 202) é o órfão — só alerta, nunca cancela.
+        self.futures.open_stops = [
+            {"algoId": 201, "triggerPrice": 49000.0},
+            {"algoId": 202, "triggerPrice": 49500.0},
+        ]
+
+        summary = engine.reconcile_futures_positions()
+
+        self.assertEqual(summary["orphan_stops_cancelled"], [])
+        self.assertEqual(summary["orphan_stops_pending"], [])
+        self.assertNotIn(
+            ("cancel_stop", "BTCUSDT", "201"), self.futures.calls
+        )
+        self.assertNotIn(
+            ("cancel_stop", "BTCUSDT", "202"), self.futures.calls
+        )
+        self.assertTrue(
+            any("201" in alert for alert in summary["alerts"])
+        )
+        self.assertTrue(
+            any("202" in alert for alert in summary["alerts"])
+        )
+
+    # ---------- 2f. posição importada sem stop (S2.6) ----------
+    def _import_external_without_stop(self, engine):
+        """Importa posição manual sem stop; devolve o resumo."""
+        self.futures.binance_position_amt = 0.05
+        self.futures.binance_entry_price = 48000.0
+        self.futures.binance_mark_price = 52000.0
+        self.futures.binance_update_time = 1_700_000_000_000
+        self.futures.free_usdt = 7600.0
+        self.futures.open_stops = []  # nenhum stop na Binance
+        return engine.reconcile_futures_positions()
+
+    def test_import_without_stop_blocks_new_entries_and_records_event(self):
+        engine = self._futures_engine()
+
+        summary = self._import_external_without_stop(engine)
+
+        self.assertEqual(len(summary["imported_external"]), 1)
+        self.assertEqual(len(summary["unprotected_imported"]), 1)
+        self.assertEqual(
+            summary["unprotected_imported"][0]["position_id"],
+            summary["imported_external"][0]["position_id"],
+        )
+        position = self.db.get_open_position("binance")
+        self.assertIsNotNone(position)
+        self.assertEqual(position.stop_price, 0.0)
+        self.assertEqual(position.exchange_stop_id, "")
+        self.assertTrue(
+            any(
+                "SEM STOP" in text and "BLOQUEADAS" in text
+                for text in _event_texts(self.db)
+            )
+        )
+        # Nenhuma entrada nova no símbolo, nem compra nem venda, e
+        # nenhuma ordem foi enviada.
+        market_before = len([c for c in self.futures.calls if c[0] == "market"])
+        buy = engine.execute_buy(
+            "trend_trail", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertFalse(buy.success)
+        self.assertIn("SEM STOP", buy.message)
+        sell = engine.execute_sell(
+            "trend_trail", "BTCUSDT", 50000.0, 0.01, stop_price=51000.0
+        )
+        self.assertFalse(sell.success)
+        self.assertIn("SEM STOP", sell.message)
+        market_after = len([c for c in self.futures.calls if c[0] == "market"])
+        self.assertEqual(market_after, market_before)
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
+
+    def test_import_with_stop_does_not_block_entries(self):
+        engine = self._futures_engine()
+        self.futures.binance_position_amt = 0.05
+        self.futures.binance_entry_price = 48000.0
+        self.futures.binance_mark_price = 52000.0
+        self.futures.free_usdt = 7600.0
+        self.futures.open_stops = [{"algoId": 777, "triggerPrice": 47000.0}]
+
+        summary = engine.reconcile_futures_positions()
+
+        self.assertEqual(len(summary["imported_external"]), 1)
+        self.assertEqual(summary["unprotected_imported"], [])
+        result = engine.execute_buy(
+            "trend_trail", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertTrue(result.success, result.message)
+
+    def test_user_stop_on_binance_unblocks_entries(self):
+        engine = self._futures_engine()
+        self._import_external_without_stop(engine)
+        blocked = engine.execute_buy(
+            "trend_trail", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertFalse(blocked.success)
+
+        # O usuário criou um stop na Binance para a posição importada.
+        self.futures.open_stops = [{"algoId": 555, "triggerPrice": 47000.0}]
+        summary = engine.reconcile_futures_positions()
+
+        position = self.db.get_open_position("binance")
+        self.assertEqual(position.exchange_stop_id, "555")
+        self.assertAlmostEqual(position.stop_price, 47000.0)
+        self.assertTrue(
+            any("adotado" in text for text in _event_texts(self.db))
+        )
+        result = engine.execute_buy(
+            "trend_trail", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
+        )
+        self.assertTrue(result.success, result.message)
 
 
 if __name__ == "__main__":

@@ -310,7 +310,9 @@ class FakeFuturesClient:
             },
         }
 
-    def place_stop_market(self, symbol, side, stop_price, close_position=True):
+    def place_stop_market(
+        self, symbol, side, stop_price, close_position=True, client_algo_id=None
+    ):
         self.calls.append(("stop", side, stop_price, close_position))
         stop_id = self._next_stop
         self._next_stop += 1

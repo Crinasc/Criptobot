@@ -5,6 +5,7 @@ executado pelo motor a cada ciclo de preço (inclusive entre candles).
 """
 
 import json
+import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from typing import Optional
 from cryptobot_lab.database import Database, Position
 from cryptobot_lab.engine import ExecutionEngine
 from cryptobot_lab.indicators import Candle, Indicators
+
+logger = logging.getLogger(__name__)
 
 QTY_STEP = Decimal("0.00001")
 
@@ -490,6 +493,11 @@ class TrendTrailStrategy(StrategyBase):
             adx_period=self._int("htf_adx_period", 14),
         )
         self._htf_trend = ""
+        # Timestamp (ms) do candle do timeframe superior que definiu a
+        # direção atual (NF5). Sem ele a direção valeria para sempre se o
+        # feed de 15m falhasse — usa-se o relógio do candle, não o de
+        # parede, para não misturar bases de tempo.
+        self._htf_trend_ts = 0
         self.load_state()
 
     def _htf_direction(self) -> str:
@@ -527,6 +535,44 @@ class TrendTrailStrategy(StrategyBase):
         self.htf_indicators.update(candle)
         if self.htf_indicators.is_ready():
             self._htf_trend = self._htf_direction()
+            self._htf_trend_ts = candle.timestamp
+
+    def _htf_timeframe_ms(self) -> int:
+        """Duração de um candle do timeframe superior, em milissegundos."""
+        value = (self.higher_timeframe or "15m").strip().lower()
+        try:
+            if value.endswith("m"):
+                return int(value[:-1]) * 60_000
+            if value.endswith("h"):
+                return int(value[:-1]) * 3_600_000
+            if value.endswith("d"):
+                return int(value[:-1]) * 86_400_000
+        except ValueError:
+            pass
+        return 15 * 60_000
+
+    def _expire_stale_htf_trend(self, now_ts: int) -> None:
+        """Zera a direção do 15m após 2 candles sem atualização (NF5).
+
+        Sem candle novo do timeframe superior, a direção antiga não vale
+        mais: é zerada com log de aviso e as entradas ficam bloqueadas
+        (a entrada exige direção "long"/"short"). A direção só volta com
+        um candle novo do 15m.
+        """
+        if not self._htf_trend or not self._htf_trend_ts:
+            return
+        ttl_ms = 2 * self._htf_timeframe_ms()
+        if now_ts - self._htf_trend_ts < ttl_ms:
+            return
+        logger.warning(
+            "Direção do %s (%s) expirada: %d min sem candle novo; "
+            "novas entradas bloqueadas até o próximo candle de %s.",
+            self.higher_timeframe,
+            self._htf_trend,
+            (now_ts - self._htf_trend_ts) // 60_000,
+            self.higher_timeframe,
+        )
+        self._htf_trend = ""
 
     def _trend(self) -> tuple[bool, bool]:
         adx = self.indicators.adx
@@ -588,6 +634,8 @@ class TrendTrailStrategy(StrategyBase):
         return Signal(SignalType.NONE, candle.close, reason=result.message)
 
     def on_candle_closed(self, candle: Candle) -> Signal:
+        # A direção do 15m expira antes de qualquer decisão de entrada.
+        self._expire_stale_htf_trend(candle.timestamp)
         vals = self.indicators.update(candle)
         if not self.indicators.is_ready():
             return Signal(SignalType.NONE, candle.close)

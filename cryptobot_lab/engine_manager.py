@@ -51,6 +51,7 @@ def ensure_engine_running(database: Database) -> Optional[BackgroundEngine]:
 
         # Motor morreu/existe mas não está rodando -> descarta.
         if engine is not None and not engine.running:
+            engine.stop()  # libera a trava exclusiva (B4.5), se a tiver
             _engines.pop(key, None)
             engine = None
 
