@@ -73,7 +73,7 @@ def main() -> None:
             binance_connected = bool(settings_obj.binance_connected and settings_obj.binance_api_key)
         else:
             binance_connected = bool(
-                settings_obj.binance_testnet_connected and settings_obj.binance_testnet_api_key
+                settings_obj.futures_connected and settings_obj.effective_futures_api_key
             )
 
         bot_param = _query_value("bot", "")

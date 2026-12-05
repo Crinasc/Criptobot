@@ -1,12 +1,13 @@
 """Testes do motor de background: ativação/desativação em tempo real."""
 
+import os
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptobot_lab.background_engine import BackgroundEngine
+from cryptobot_lab.background_engine import BackgroundEngine, run_background_engine
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.indicators import Candle
 
@@ -252,6 +253,67 @@ class BackgroundEngineSyncTests(unittest.TestCase):
             )
         )
         self.assertIsNotNone(self.db.get_open_position("ema_flow"))
+
+
+class _FakeStandaloneEngine:
+    """Motor falso: só registra que foi criado, sem rede nem loop."""
+
+    instances = []
+
+    def __init__(self, database, settings, poll_interval_seconds=10):
+        self.database = database
+        self.settings = settings
+        self.running = False
+        _FakeStandaloneEngine.instances.append(self)
+
+    def _setup_signals(self):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class RunBackgroundEngineKeyGateTests(unittest.TestCase):
+    """Lote 3 (bug do motor standalone): o motor só pode subir se houver
+    chave Futures efetiva — no Testnet, a chave Futures própria basta."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.environment = patch.dict(os.environ, {"CRYPTOBOT_DATA_DIR": self.temporary.name})
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.db_path = Path(self.temporary.name) / "test.sqlite3"
+        self.db = Database(self.db_path)
+        self.db.initialize()
+        _FakeStandaloneEngine.instances.clear()
+
+    def _run_with_fake_engine(self):
+        with patch(
+            "cryptobot_lab.background_engine.BackgroundEngine",
+            _FakeStandaloneEngine,
+        ):
+            run_background_engine(str(self.db_path))
+
+    def test_testnet_with_only_futures_keys_starts_engine(self):
+        self.db.save_settings(
+            Settings(
+                binance_environment="testnet",
+                futures_api_key="f" * 25,
+                futures_api_secret="g" * 25,
+                futures_connected=True,
+            )
+        )
+        self._run_with_fake_engine()
+        self.assertEqual(len(_FakeStandaloneEngine.instances), 1)
+
+    def test_no_keys_blocks_engine(self):
+        self.db.save_settings(Settings())
+        self._run_with_fake_engine()
+        self.assertEqual(len(_FakeStandaloneEngine.instances), 0)
 
 
 if __name__ == "__main__":
