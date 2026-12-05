@@ -6,12 +6,6 @@ import streamlit as st
 
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine import remaining_entry_cost
-from cryptobot_lab.account_analytics import (
-    holdings_from_snapshot,
-    prices_from_snapshot,
-    realized_series,
-    summarize,
-)
 from cryptobot_lab.auto_sync import cache_age_seconds, preferred_snapshot, validated_accounts
 from cryptobot_lab.engine_manager import running_engine
 from cryptobot_lab.theme import (
@@ -59,9 +53,9 @@ def _qty(value: float) -> str:
     return text or "0"
 
 
-def _prices_for_positions(database: Database, snapshot: dict | None) -> dict[str, float]:
-    """Preço de mercado por símbolo: snapshot da Binance e motor local."""
-    prices = prices_from_snapshot(snapshot) if snapshot else {}
+def _prices_for_positions(database: Database) -> dict[str, float]:
+    """Preço de mercado por símbolo, do motor local."""
+    prices: dict[str, float] = {}
     engine = running_engine(database)
     if engine is not None:
         prices.update(getattr(engine, "current_prices", {}) or {})
@@ -163,8 +157,7 @@ def dashboard(
             )
         else:
             connected = bool(
-                settings_now.binance_testnet_connected
-                and settings_now.binance_testnet_api_key
+                settings_now.futures_connected and settings_now.futures_api_key
             )
 
         wallet = database.load_wallet()
@@ -178,7 +171,7 @@ def dashboard(
             for position in database.get_all_positions()
             if position.status == "open"
         ]
-        position_prices = _prices_for_positions(database, snapshot)
+        position_prices = _prices_for_positions(database)
         position_value = sum(
             float(position.quantity)
             * (
@@ -203,57 +196,31 @@ def dashboard(
             environment = str(snapshot.get("environment", settings_now.binance_environment))
             account_label = "Demo" if environment == "demo" else "Testnet"
             st.caption(
-                f"Conta {account_label} (Spot): saldo, ordens e resultado sincronizados "
-                "automaticamente com a Binance. A carteira principal da Binance pode "
-                "somar Funding/Earn; aqui é só a conta Spot."
+                f"Conta {account_label} (Futures): saldo e posições sincronizados "
+                "automaticamente com a Binance Futures."
             )
             total_balance = float(snapshot.get("total_usdt", 0.0) or 0.0)
-            locked_usdt = sum(
-                float(item.get("locked", 0.0) or 0.0)
-                * float(item.get("price_usdt", 0.0) or 0.0)
-                for item in snapshot.get("balances", {}).values()
-            )
-            # Disponível é o que não está travado em ordem. Cripto livre não é
-            # operação em andamento: a Binance só mostra ordem aberta quando há saldo bloqueado.
-            available_usdt = float(snapshot.get("cash_usdt", 0.0) or 0.0)
-            capital_in_operation = locked_usdt + position_value
+            available_usdt = float(snapshot.get("available_usdt", 0.0) or 0.0)
+            invested_usdt = float(snapshot.get("invested_usdt", 0.0) or 0.0)
+            # Margem em uso (a 1x, igual ao valor das posições abertas).
+            capital_in_operation = max(invested_usdt, position_value) if open_positions else invested_usdt
             pct_operation = (
                 (capital_in_operation / total_balance * 100) if total_balance > 0 else 0.0
             )
-            free_crypto = max(
-                0.0,
-                total_balance - float(snapshot.get("cash_usdt", 0.0) or 0.0) - locked_usdt,
-            )
-            if capital_in_operation < 0.01 and free_crypto >= 0.01:
-                st.caption(
-                    f"Nenhuma ordem aberta. {_brl(free_crypto)} USDT em cripto livre "
-                    "já estão no saldo total, não em operação."
-                )
-
-            holdings = holdings_from_snapshot(snapshot)
-            result = summarize(
-                trades,
-                prices=prices_from_snapshot(snapshot),
-                environment=environment,
-                holdings=holdings,
-            )
-            series = realized_series(trades, environment=environment, holdings=holdings)
-            total_profit = result["total"]
-            today_profit = result["realized_today"]
-            base_capital = total_balance - total_profit
+            # O resultado vem da contabilidade local do motor (realizado +
+            # aberto das posições que ele gerencia); o saldo total acima é
+            # o patrimônio real da conta Futures na Binance.
+            total_profit = wallet.realized_pnl + wallet.unrealized_pnl
             total_profit_pct = (
-                (total_profit / base_capital * 100) if base_capital > 0 else 0.0
+                (total_profit / wallet.initial_capital * 100)
+                if wallet.initial_capital > 0
+                else 0.0
             )
+            today_profit = realized_pnl_today(database)
             today_profit_pct = (
                 (today_profit / total_balance * 100) if total_balance > 0 else 0.0
             )
-
-            unpriced = snapshot.get("unpriced_assets") or []
-            if unpriced:
-                names = ", ".join(str(item["asset"]) for item in unpriced[:6])
-                st.caption(
-                    f"Ativos sem cotação em USDT (não somados): {names}."
-                )
+            series = realized_pnl_series(database)
         else:
             if has_account:
                 st.warning(
@@ -285,10 +252,10 @@ def dashboard(
         metrics_row(
             [
                 {
-                    "label": "Saldo total (Spot)",
+                    "label": "Saldo total (Futures)",
                     "value": _brl(total_balance),
                     "currency": "USDT",
-                    "sub_value": f"Disponível (stablecoins): {_brl(available_usdt)} USDT",
+                    "sub_value": f"Disponível: {_brl(available_usdt)} USDT",
                 },
                 {
                     "label": "Capital em operação",

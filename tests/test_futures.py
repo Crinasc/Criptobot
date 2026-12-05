@@ -266,7 +266,7 @@ class FuturesClientTests(unittest.TestCase):
         self.assertEqual(kwargs["triggerPrice"], "49000")
         self.assertEqual(kwargs["closePosition"], "true")
 
-    def test_demo_falls_back_to_shared_spot_key(self):
+    def test_demo_falls_back_to_shared_demo_key(self):
         factory = MagicMock()
 
         settings = Settings(
@@ -284,7 +284,7 @@ class FuturesClientTests(unittest.TestCase):
             demo=True,
         )
 
-    def test_testnet_does_not_reuse_spot_key(self):
+    def test_testnet_does_not_reuse_demo_key(self):
         factory = MagicMock()
 
         settings = Settings(

@@ -1,4 +1,4 @@
-"""Testes da sincronização automática de histórico e saldo."""
+"""Testes da sincronização automática de histórico e saldo Futures."""
 
 import tempfile
 import unittest
@@ -16,17 +16,20 @@ def _validated_settings() -> Settings:
         binance_connected=True,
         binance_last_checked_at="03/12/2026 10:00:00",
         binance_environment="demo",
-        binance_testnet_api_key="tk" * 13,
-        binance_testnet_api_secret="ts" * 13,
-        binance_testnet_connected=True,
-        binance_testnet_last_checked_at="03/12/2026 10:00:00",
+        futures_api_key="fk" * 15,
+        futures_api_secret="fs" * 15,
+        futures_connected=True,
+        futures_last_checked_at="03/12/2026 10:00:00",
     )
 
 
-class FakeOverviewClient:
+class FakeFuturesOverviewClient:
     def __init__(self, settings, timeout: int = 20):
         self.settings = settings
         self.timeout = timeout
+
+    def is_configured(self) -> bool:
+        return True
 
     def get_account_overview(self):
         environment = self.settings.binance_environment
@@ -34,10 +37,22 @@ class FakeOverviewClient:
         return {
             "success": True,
             "data": {
-                "balances": {},
+                "balances": {
+                    "USDT": {
+                        "free": total,
+                        "locked": 0.0,
+                        "total": total,
+                        "price_usdt": 1.0,
+                        "value_usdt": total,
+                    }
+                },
                 "total_usdt": total,
                 "available_usdt": total,
+                "cash_usdt": total,
                 "invested_usdt": 0.0,
+                "unrealized_profit_usdt": 0.0,
+                "positions": [],
+                "open_positions": 0,
             },
         }
 
@@ -68,25 +83,25 @@ class AutoSyncTests(unittest.TestCase):
             auto_sync,
             "sync_binance_history",
             return_value={"success": True, "imported": 2, "message": "2 importadas"},
-        ) as sync_mock, patch.object(auto_sync, "BinanceClient", FakeOverviewClient):
+        ) as sync_mock, patch.object(auto_sync, "BinanceFuturesClient", FakeFuturesOverviewClient):
             result = auto_sync.ensure_auto_sync(self.db, settings, self.state)
 
         self.assertEqual(sync_mock.call_count, 1)
         self.assertEqual(result["accounts"], ["demo", "testnet"])
-        self.assertIn("demo", self.state[auto_sync.SNAPSHOTS_KEY])
+        self.assertIn("demo", self.state[auto_sync.FUTURES_SNAPSHOTS_KEY])
         self.assertEqual(self.state[auto_sync.MESSAGE_KEY][0], "success")
         self.assertFalse(auto_sync.auto_sync_pending(settings, self.state))
 
         # Segunda execução dentro do TTL não consulta a Binance novamente.
         with patch.object(auto_sync, "sync_binance_history") as sync_mock2, patch.object(
-            auto_sync, "BinanceClient", FakeOverviewClient
+            auto_sync, "BinanceFuturesClient", FakeFuturesOverviewClient
         ):
             auto_sync.ensure_auto_sync(self.db, settings, self.state)
         sync_mock2.assert_not_called()
 
     def test_preferred_snapshot_uses_active_when_it_has_funds(self):
         settings = _validated_settings()
-        self.state[auto_sync.SNAPSHOTS_KEY] = {
+        self.state[auto_sync.FUTURES_SNAPSHOTS_KEY] = {
             "demo": {"environment": "demo", "total_usdt": 1500.0},
             "testnet": {"environment": "testnet", "total_usdt": 20.0},
         }
@@ -101,7 +116,7 @@ class AutoSyncTests(unittest.TestCase):
 
     def test_preferred_snapshot_falls_back_to_account_with_funds(self):
         settings = Settings(binance_environment="testnet")
-        self.state[auto_sync.SNAPSHOTS_KEY] = {
+        self.state[auto_sync.FUTURES_SNAPSHOTS_KEY] = {
             "demo": {"environment": "demo", "total_usdt": 1500.0},
             "testnet": {"environment": "testnet", "total_usdt": 0.0},
         }
@@ -113,7 +128,7 @@ class AutoSyncTests(unittest.TestCase):
         auto_sync.save_sync_cache(
             self.db,
             {
-                auto_sync.SNAPSHOTS_KEY: {
+                auto_sync.FUTURES_SNAPSHOTS_KEY: {
                     "demo": {"environment": "demo", "total_usdt": 10.0},
                     "testnet": {"environment": "testnet", "total_usdt": 80.0},
                 }

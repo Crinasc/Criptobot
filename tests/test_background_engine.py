@@ -29,10 +29,10 @@ class FakeMarketClient:
                 100.0,
             ])
 
-    def get_symbol_ticker(self, symbol: str):
+    def futures_symbol_ticker(self, symbol: str):
         return {"price": str(self.base_price)}
 
-    def get_klines(self, symbol: str, interval: str, limit: int):
+    def futures_klines(self, symbol: str, interval: str, limit: int):
         return self.klines[-limit:]
 
 
@@ -105,7 +105,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
             binance_last_checked_at="2026-12-05 12:00:00",
         )
         self.db.save_settings(settings)
-        with patch("cryptobot_lab.binance_client.BinanceClient") as client_factory:
+        with patch("cryptobot_lab.futures_client.BinanceFuturesClient") as client_factory:
             client = client_factory.return_value
             client.is_configured.return_value = True
             client.get_account_commission.return_value = {

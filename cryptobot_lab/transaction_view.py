@@ -99,7 +99,7 @@ def load_transaction_rows(
         # Carrega snapshots em cache para cobrir os dois ambientes.
         try:
             from cryptobot_lab.auto_sync import load_sync_cache
-            for env_name, snap in (load_sync_cache(database).get("binance_account_snapshots") or {}).items():
+            for env_name, snap in (load_sync_cache(database).get("binance_futures_snapshots") or {}).items():
                 if isinstance(snap, dict):
                     snapshots[str(env_name)] = snap
         except Exception:

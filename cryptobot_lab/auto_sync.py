@@ -12,7 +12,6 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from cryptobot_lab.binance_client import BinanceClient
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.futures_client import BinanceFuturesClient
 from cryptobot_lab.history_sync import sync_binance_history
@@ -22,8 +21,6 @@ HISTORY_TTL_SECONDS = 120
 ACCOUNT_TTL_SECONDS = 15
 
 HISTORY_STAMP_KEY = "binance_history_synced_at"
-ACCOUNTS_STAMP_KEY = "binance_accounts_synced_at"
-SNAPSHOTS_KEY = "binance_account_snapshots"
 FUTURES_SNAPSHOTS_KEY = "binance_futures_snapshots"
 FUTURES_ACCOUNTS_STAMP_KEY = "binance_futures_accounts_synced_at"
 MESSAGE_KEY = "binance_sync_message"
@@ -39,20 +36,27 @@ _logger = logging.getLogger("cryptobot_lab")
 
 
 def validated_accounts(settings: Settings) -> list[str]:
-    """Ambientes (demo/testnet) efetivamente validados por um teste de conexão."""
+    """Ambientes (demo/testnet) efetivamente validados por um teste de conexão.
+
+    A validação é feita só no Futures: no Demo vale a chave do Demo
+    (``binance_api_key``, a mesma do Futures Demo); no Testnet valem as
+    chaves Futures próprias (``futures_api_key``).
+    """
     accounts = []
     if (
-        settings.binance_connected
-        and settings.binance_api_key
-        and settings.binance_api_secret
-        and settings.binance_last_checked_at
+        settings.futures_connected
+        and settings.futures_last_checked_at
+        and (
+            (settings.futures_api_key and settings.futures_api_secret)
+            or (settings.binance_api_key and settings.binance_api_secret)
+        )
     ):
         accounts.append("demo")
     if (
-        settings.binance_testnet_connected
-        and settings.binance_testnet_api_key
-        and settings.binance_testnet_api_secret
-        and settings.binance_testnet_last_checked_at
+        settings.futures_connected
+        and settings.futures_api_key
+        and settings.futures_api_secret
+        and settings.futures_last_checked_at
     ):
         accounts.append("testnet")
     return accounts
@@ -68,7 +72,7 @@ def auto_sync_pending(settings: Settings, state: Any) -> bool:
     if not validated_accounts(settings):
         return False
     return _due(state, HISTORY_STAMP_KEY, HISTORY_TTL_SECONDS) or _due(
-        state, ACCOUNTS_STAMP_KEY, ACCOUNT_TTL_SECONDS
+        state, FUTURES_ACCOUNTS_STAMP_KEY, ACCOUNT_TTL_SECONDS
     )
 
 
@@ -90,80 +94,19 @@ def run_history_sync(
     return result
 
 
-def refresh_account_snapshots(
-    settings: Settings,
-    state: Any,
-    environments: list[str] | None = None,
-    force: bool = False,
-) -> dict[str, dict[str, Any]]:
-    """Atualiza o saldo real de cada conta validada, com cache na sessão."""
-    if not force and not _due(state, ACCOUNTS_STAMP_KEY, ACCOUNT_TTL_SECONDS):
-        return state.get(SNAPSHOTS_KEY, {})
-
-    envs = environments if environments is not None else validated_accounts(settings)
-    snapshots = dict(state.get(SNAPSHOTS_KEY, {}))
-    errors: list[str] = []
-    for environment in envs:
-        client = BinanceClient(
-            replace(settings, binance_environment=environment), timeout=8
-        )
-        result = client.get_account_overview()
-        if result.get("success"):
-            data = dict(result["data"])
-            data["environment"] = environment
-            data["fetched_at"] = time.time()
-            snapshots[environment] = data
-        else:
-            errors.append(result.get("message", environment))
-
-    state[ACCOUNTS_STAMP_KEY] = time.time()
-    if snapshots:
-        state[SNAPSHOTS_KEY] = snapshots
-    if errors and not snapshots:
-        state[MESSAGE_KEY] = ("warning", "Não foi possível consultar o saldo: " + "; ".join(errors))
-    return snapshots
-
-
-def _count_open_futures_positions(client: Any) -> int | None:
-    """Número de posições Futures abertas, numa única chamada sem símbolo.
-
-    Melhor esforço: devolve ``None`` quando o cliente não expõe o cliente
-    bruto da API ou a consulta falha — nesse caso o snapshot fica sem a
-    chave ``open_positions`` em vez de quebrar a sincronização.
-    """
-    raw = getattr(client, "client", None)
-    if raw is None or not hasattr(raw, "futures_position_information"):
-        return None
-    try:
-        positions = raw.futures_position_information()
-    except Exception:
-        return None
-    if not isinstance(positions, list):
-        return None
-    count = 0
-    for item in positions:
-        try:
-            if float(item.get("positionAmt", 0) or 0) != 0:
-                count += 1
-        except (TypeError, ValueError):
-            continue
-    return count
-
-
 def refresh_futures_snapshots(
     settings: Settings,
     state: Any,
     environments: list[str] | None = None,
     force: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Atualiza o saldo livre USDT e as posições abertas do Futures.
+    """Atualiza a visão da conta Futures (patrimônio, saldo livre e posições).
 
     Guarda em ``state[FUTURES_SNAPSHOTS_KEY]``, com carimbo próprio
-    (mesmo TTL de 15 s do Spot), sem tocar nos snapshots Spot nem mudar o
-    formato deles. Só roda quando o Futures foi validado
+    (TTL de 15 s). Só roda quando o Futures foi validado
     (``settings.futures_connected``): sem isso a chave pode nem ter
     permissão de Futures. Falhas por conta são registradas e não levantam
-    exceção — o sync Spot nunca depende daqui.
+    exceção.
     """
     if not settings.futures_connected:
         return state.get(FUTURES_SNAPSHOTS_KEY, {})
@@ -183,16 +126,13 @@ def refresh_futures_snapshots(
             continue
         if not client.is_configured():
             continue
-        result = client.get_free_balance("USDT")
+        result = client.get_account_overview()
         if not result.get("success"):
             errors.append(f"futures:{environment}: {result.get('message', 'sem acesso à conta')}")
             continue
         data = dict(result["data"])
         data["environment"] = environment
         data["fetched_at"] = time.time()
-        open_positions = _count_open_futures_positions(client)
-        if open_positions is not None:
-            data["open_positions"] = open_positions
         snapshots[environment] = data
 
     state[FUTURES_ACCOUNTS_STAMP_KEY] = time.time()
@@ -214,23 +154,16 @@ def ensure_auto_sync(
         return {
             "accounts": [],
             "history": None,
-            "snapshots": {},
             "futures_snapshots": {},
         }
 
     history = run_history_sync(database, state, environments=accounts)
-    snapshots = refresh_account_snapshots(settings, state, environments=accounts)
-    try:
-        futures_snapshots = refresh_futures_snapshots(
-            settings, state, environments=accounts
-        )
-    except Exception:
-        # Falha no Futures não pode quebrar o sync Spot já feito acima.
-        futures_snapshots = state.get(FUTURES_SNAPSHOTS_KEY, {})
+    futures_snapshots = refresh_futures_snapshots(
+        settings, state, environments=accounts
+    )
     return {
         "accounts": accounts,
         "history": history,
-        "snapshots": snapshots,
         "futures_snapshots": futures_snapshots,
     }
 
@@ -250,7 +183,7 @@ def load_sync_cache(database: Database) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def cache_age_seconds(database: Database, key: str = ACCOUNTS_STAMP_KEY) -> float | None:
+def cache_age_seconds(database: Database, key: str = FUTURES_ACCOUNTS_STAMP_KEY) -> float | None:
     stamp = float(load_sync_cache(database).get(key, 0.0) or 0.0)
     if stamp <= 0:
         return None
@@ -260,8 +193,6 @@ def cache_age_seconds(database: Database, key: str = ACCOUNTS_STAMP_KEY) -> floa
 def save_sync_cache(database: Database, state: Any) -> None:
     payload = {
         HISTORY_STAMP_KEY: float(state.get(HISTORY_STAMP_KEY, 0.0) or 0.0),
-        ACCOUNTS_STAMP_KEY: float(state.get(ACCOUNTS_STAMP_KEY, 0.0) or 0.0),
-        SNAPSHOTS_KEY: state.get(SNAPSHOTS_KEY, {}) or {},
         FUTURES_ACCOUNTS_STAMP_KEY: float(
             state.get(FUTURES_ACCOUNTS_STAMP_KEY, 0.0) or 0.0
         ),
@@ -291,7 +222,6 @@ def _sync_once(database: Database, force: bool = False) -> None:
     state = load_sync_cache(database)
     if force:
         state[HISTORY_STAMP_KEY] = 0.0
-        state[ACCOUNTS_STAMP_KEY] = 0.0
         state[FUTURES_ACCOUNTS_STAMP_KEY] = 0.0
     if not validated_accounts(settings):
         return
@@ -360,10 +290,10 @@ def preferred_snapshot(
     state: Any = None,
     database: Database | None = None,
 ) -> dict[str, Any] | None:
-    """Saldo da conta ativa; se ela estiver vazia, usa a conta com patrimônio."""
-    snapshots = state.get(SNAPSHOTS_KEY, {}) if state is not None else {}
+    """Saldo Futures da conta ativa; se ela estiver vazia, usa a conta com patrimônio."""
+    snapshots = state.get(FUTURES_SNAPSHOTS_KEY, {}) if state is not None else {}
     if not snapshots and database is not None:
-        snapshots = load_sync_cache(database).get(SNAPSHOTS_KEY, {}) or {}
+        snapshots = load_sync_cache(database).get(FUTURES_SNAPSHOTS_KEY, {}) or {}
     if not snapshots:
         return None
     active = snapshots.get(settings.binance_environment)

@@ -267,7 +267,7 @@ class AppTests(unittest.TestCase):
         self.assertAlmostEqual(sell_row["pnl"], 90.0)
 
     @patch(
-        "cryptobot_lab.pages.settings.BinanceClient.test_connection",
+        "cryptobot_lab.pages.settings.BinanceFuturesClient.test_connection",
         return_value={
             "success": True,
             "can_trade": True,
@@ -291,7 +291,7 @@ class AppTests(unittest.TestCase):
         self.assertTrue(saved.binance_connected)
 
     @patch(
-        "cryptobot_lab.pages.settings.BinanceClient.test_connection",
+        "cryptobot_lab.pages.settings.BinanceFuturesClient.test_connection",
         return_value={
             "success": False,
             "message": "Erro da Binance: Invalid API-key",

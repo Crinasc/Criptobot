@@ -25,6 +25,7 @@ from cryptobot_lab.cost_calculator import (
 )
 from cryptobot_lab.database import Database, Position, Trade
 from cryptobot_lab.engine import ExecutionEngine, SimulatedWalletManager
+from cryptobot_lab.futures_client import BinanceFuturesClient
 
 SYMBOL = "BTCUSDT"
 STRATEGY = "test_strategy"
@@ -66,20 +67,64 @@ def _zero_spread_calculator(symbol: str) -> CostCalculator:
     return CostCalculator(commission, book_ticker, depth)
 
 
-class FakeDemoBalances:
-    """Só o saldo livre da Demo, usado pelo sync da carteira (C5)."""
+class FakeFuturesCloseClient:
+    """Cliente Futures falso: executa fechamentos a mercado com taxa taker 0,10%."""
 
-    def __init__(self, usdt: float = 10000.0):
-        self.usdt = usdt
+    parse_order_fill = staticmethod(BinanceFuturesClient.parse_order_fill)
+
+    def __init__(self, price: float = 80.0):
+        self.price = price
+        self._next_order = 1
 
     def is_configured(self) -> bool:
         return True
 
-    def get_balances(self, assets=("USDT",)) -> dict:
-        data = {
-            "USDT": {"free": self.usdt, "locked": 0.0, "total": self.usdt},
+    def get_symbol_filters(self, symbol: str) -> dict:
+        return {
+            "success": True,
+            "data": {
+                "symbol": symbol,
+                "base_asset": "BTC",
+                "quote_asset": "USDT",
+                "status": "TRADING",
+                "step_size": 0.00001,
+                "min_qty": 0.00001,
+                "market_step_size": 0.00001,
+                "market_min_qty": 0.00001,
+                "tick_size": 0.01,
+                "min_notional": 5.0,
+            },
         }
-        return {"success": True, "data": {asset: data[asset] for asset in assets}}
+
+    def place_market_order(
+        self, symbol, side, quantity, reduce_only=False, new_client_order_id=None
+    ) -> dict:
+        order_id = self._next_order
+        self._next_order += 1
+        notional = quantity * self.price
+        fee = notional * 0.001  # taker 0,10%
+        return {
+            "success": True,
+            "order": {
+                "orderId": order_id,
+                "clientOrderId": new_client_order_id or f"fake-{order_id}",
+                "status": "FILLED",
+                "executedQty": f"{quantity:.8f}",
+                "avgPrice": f"{self.price:.8f}",
+                "cumQuote": f"{notional:.8f}",
+                "fills": [{"commission": f"{fee:.8f}", "commissionAsset": "USDT"}],
+                "updateTime": 1_700_000_000_000,
+            },
+        }
+
+    def get_order(self, symbol, order_id=None, client_order_id=None) -> dict:
+        return {"success": False, "not_found": True, "message": "Sem consulta."}
+
+    def place_stop_market(self, symbol, side, stop_price, close_position=True):
+        return {"success": True, "order": {"algoId": 5}}
+
+    def cancel_algo_order(self, symbol, algo_id):
+        return {"success": True}
 
 
 class WalletAccountingTests(unittest.TestCase):
@@ -198,19 +243,21 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertAlmostEqual(position.realized_pnl, 198.20, places=2)
 
     def test_demo_short_close_counts_realized_pnl_once(self):
-        """C5: fechar short legado em Demo soma o P&L uma única vez.
+        """C5: fechar short em Demo Futures soma o P&L uma única vez.
 
-        O short foi aberto fora da Demo (posição legada local) e é fechado
-        recomprando 5 @80 e 5 @80. Antes da correção, o release_margin e o
-        sync somavam o mesmo net_pnl: realizado 198,20 após o parcial
-        (2x) e 396,40 após o total (4x).
+        O short (posição local, sem stop na corretora) é fechado
+        recomprando 5 @80 e 5 @80 no Futures Demo. Antes da correção, o
+        release_margin e o sync da carteira somavam o mesmo net_pnl:
+        realizado 198,20 após o parcial (2x) e 396,40 após o total (4x).
+        Sem o sync da carteira, o disponível final é a contabilidade
+        local: 10.000 - 1.001 (reserva) + 599,60 x 2 pernas = 10.198,20.
         """
         self.db.set_execution_mode("demo")
-        fake = FakeDemoBalances(usdt=10000.0)
+        fake = FakeFuturesCloseClient(price=80.0)
         demo_engine = ExecutionEngine(
             self.db,
             cost_calculator_factory=_zero_spread_calculator,
-            demo_client_factory=lambda settings: fake,
+            futures_client_factory=lambda settings: fake,
         )
 
         # Short legado de 10 @100 com taxa de entrada 1,00 registrada.
@@ -262,10 +309,9 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertAlmostEqual(wallet.invested_capital, 0.0, places=2)
         self.assertAlmostEqual(wallet.realized_pnl, 198.20, places=2)
         self.assertAlmostEqual(wallet.unrealized_pnl, 0.0, places=2)
-        # Com a posição encerrada, o sync passa a espelhar o saldo livre
-        # da Demo (10.000,00 do fake) no disponível — comportamento do
-        # sync, fora do escopo desta correção (ver relatório, C5).
-        self.assertAlmostEqual(wallet.available_balance, 10000.00, places=2)
+        # Sem o sync da carteira (removido com o Spot), o disponível final
+        # é a contabilidade local: 10.198,20.
+        self.assertAlmostEqual(wallet.available_balance, 10198.20, places=2)
 
         position = self.db.get_position(position_id)
         self.assertEqual(position.status, "closed")

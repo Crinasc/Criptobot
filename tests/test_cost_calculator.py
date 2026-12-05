@@ -1,9 +1,9 @@
-"""Testes para CostCalculator e integração com BinanceClient."""
+"""Testes para CostCalculator e integração com BinanceFuturesClient."""
 
 import unittest
 from unittest.mock import MagicMock, patch
 
-from cryptobot_lab.binance_client import BinanceClient
+from cryptobot_lab.futures_client import BinanceFuturesClient
 from cryptobot_lab.cost_calculator import (
     CommissionInfo,
     BookTickerInfo,
@@ -191,8 +191,8 @@ class CostCalculatorTests(unittest.TestCase):
         self.assertLess(maker_result.total_costs, taker_result.total_costs)
 
 
-class BinanceClientCostIntegrationTests(unittest.TestCase):
-    """Testes de integração mockados para BinanceClient + CostCalculator."""
+class BinanceFuturesClientCostIntegrationTests(unittest.TestCase):
+    """Testes de integração mockados para BinanceFuturesClient + CostCalculator."""
 
     def setUp(self):
         self.settings = Settings(
@@ -210,34 +210,26 @@ class BinanceClientCostIntegrationTests(unittest.TestCase):
 
     def test_get_account_commission_parses_correctly(self):
         mock_client = self._create_mock_client({
-            "get_account_commission": {
+            "futures_commission_rate": {
                 "symbol": "BTCUSDT",
-                "standardCommission": {
-                    "maker": "0.00100000",
-                    "taker": "0.00120000",
-                    "buyer": "0.00100000",
-                    "seller": "0.00100000",
-                },
-                "discount": {
-                    "enabledForAccount": True,
-                    "enabledForSymbol": True,
-                    "discountAsset": "BNB",
-                    "discount": "0.25000000",
-                },
+                "makerCommissionRate": "0.00020000",
+                "takerCommissionRate": "0.00040000",
             }
         })
-        client = BinanceClient(self.settings, client_factory=lambda *a, **kw: mock_client)
+        client = BinanceFuturesClient(self.settings, client_factory=lambda *a, **kw: mock_client)
         result = client.get_account_commission("BTCUSDT")
         self.assertTrue(result["success"])
         data = result["data"]
-        self.assertAlmostEqual(data["maker_commission"], 0.001)
-        self.assertAlmostEqual(data["taker_commission"], 0.0012)
-        self.assertTrue(data["discount_enabled_account"])
-        self.assertAlmostEqual(data["discount_rate"], 0.25)
+        self.assertAlmostEqual(data["maker_commission"], 0.0002)
+        self.assertAlmostEqual(data["taker_commission"], 0.0004)
+        # Ordens a mercado são taker; o Futures não tem desconto BNB aqui.
+        self.assertAlmostEqual(data["buyer_commission"], 0.0004)
+        self.assertFalse(data["discount_enabled_account"])
+        self.assertAlmostEqual(data["discount_rate"], 0.0)
 
     def test_get_book_ticker_parses_correctly(self):
         mock_client = self._create_mock_client({
-            "get_orderbook_ticker": {
+            "futures_orderbook_ticker": {
                 "symbol": "BTCUSDT",
                 "bidPrice": "50000.00",
                 "bidQty": "1.5",
@@ -245,7 +237,7 @@ class BinanceClientCostIntegrationTests(unittest.TestCase):
                 "askQty": "2.0",
             }
         })
-        client = BinanceClient(self.settings, client_factory=lambda *a, **kw: mock_client)
+        client = BinanceFuturesClient(self.settings, client_factory=lambda *a, **kw: mock_client)
         result = client.get_book_ticker("BTCUSDT")
         self.assertTrue(result["success"])
         data = result["data"]
@@ -257,13 +249,13 @@ class BinanceClientCostIntegrationTests(unittest.TestCase):
 
     def test_get_depth_parses_correctly(self):
         mock_client = self._create_mock_client({
-            "get_order_book": {
+            "futures_order_book": {
                 "lastUpdateId": 123,
                 "bids": [["50000.00", "1.0"], ["49990.00", "2.0"]],
                 "asks": [["50010.00", "1.0"], ["50020.00", "2.0"]],
             }
         })
-        client = BinanceClient(self.settings, client_factory=lambda *a, **kw: mock_client)
+        client = BinanceFuturesClient(self.settings, client_factory=lambda *a, **kw: mock_client)
         result = client.get_depth("BTCUSDT", limit=10)
         self.assertTrue(result["success"])
         data = result["data"]

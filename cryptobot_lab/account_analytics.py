@@ -73,7 +73,7 @@ def _unexplained_outflow(
     """Quantidade comprada que não foi vendida e também não está na conta.
 
     Conversão, transferência ou reset da Demo tiram o ativo sem gerar uma
-    ordem spot. Essa quantidade não pode continuar no FIFO, senão uma venda
+    ordem. Essa quantidade não pode continuar no FIFO, senão uma venda
     posterior realiza prejuízo contra uma compra que já saiu da carteira.
     """
     bought: dict[str, float] = defaultdict(float)
