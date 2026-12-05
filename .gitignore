@@ -1,13 +1,28 @@
+# Python e artefatos de build
 .venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Dados locais, caches e logs
 *.sqlite3*
 *.db
 *.db-journal
 *.log*
 *.sync.json
 *.sync.json.tmp
+
+# Segredos e configuração local
 .env
-.pytest_cache/
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Ferramentas locais
 .commandcode/
 %TEMP%/

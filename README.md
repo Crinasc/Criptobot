@@ -2,23 +2,59 @@
 
 Aplicação local em Python + Streamlit com visual inspirado na Binance para configurar, validar e acompanhar sua conta no **Binance Spot Demo** (`demo.binance.com`, sem dinheiro real).
 
+## Estrutura do projeto
+
+```text
+.
+├── app.py                    # entrada da interface Streamlit
+├── start.py                  # supervisor e inicialização da aplicação
+├── cryptobot_lab/            # motor, dados, integração Binance e interface
+│   └── pages/                # páginas do Streamlit
+├── tests/                    # suíte unittest
+├── .streamlit/config.toml    # configuração local do Streamlit
+├── requirements.txt          # faixas de versões permitidas
+└── requirements-lock.txt     # versões fixadas para reproduzir o ambiente
+```
+
+Os arquivos de entrada ficam na raiz de propósito: os comandos abaixo e o supervisor usam esses caminhos.
+
+## Preparar em outra máquina
+
+Instale Git e **Python 3.12**. No PowerShell, clone a branch principal e crie o ambiente:
+
+```powershell
+git clone --branch main https://github.com/Crinasc/Criptobot.git
+Set-Location Criptobot
+py -3.12 -m venv .venv
+& '.\.venv\Scripts\python.exe' -m pip install -r requirements-lock.txt
+```
+
+Se o comando `py -3.12` não estiver disponível, use `python -m venv .venv`.
+
+Para atualizar um clone já existente:
+
+```powershell
+git switch main
+git pull --ff-only origin main
+```
+
+Se as dependências mudarem, instale novamente a lista fixada com o comando acima.
+
 ## Como iniciar
 
-Abra um terminal **na pasta do projeto** (onde este `README.md` está) e rode:
+Na pasta do projeto, rode:
 
 ```powershell
 & '.\.venv\Scripts\python.exe' '.\start.py'
 ```
 
-> Se o `.venv` ainda não existir (ex.: ao clonar em outra máquina), crie-o uma vez:
-> ```powershell
-> python -m venv .venv
-> & '.\.venv\Scripts\python.exe' -m pip install -r requirements.txt
-> ```
-
 Acesse: **http://localhost:8501**
 
 Para encerrar, pressione **Ctrl+C** no terminal.
+
+## Dados locais e troca de máquina
+
+O SQLite, o histórico local e as chaves da API ficam fora do repositório, em `%LOCALAPPDATA%\CryptoBotLab\cryptobot.sqlite3`. Ao instalar em outro computador, o app começa com um banco local novo; conecte a conta e informe as chaves novamente em **Configurações**. Não envie esse banco ao GitHub: ele contém credenciais. Se quiser migrar histórico/configurações, transfira o arquivo por um meio privado e seguro.
 
 ## Como conectar no Binance Demo
 
@@ -76,5 +112,9 @@ Também existe um modo standalone (para rodar sem a interface). **Não rode os d
 Na pasta do projeto:
 
 ```powershell
+$env:CRYPTOBOT_DATA_DIR = Join-Path $env:TEMP ('cryptobot_tests_' + [guid]::NewGuid().ToString('N'))
 & '.\.venv\Scripts\python.exe' -m unittest discover -s tests -v
+Remove-Item Env:CRYPTOBOT_DATA_DIR
 ```
+
+O diretório temporário evita que os testes alterem o banco real da máquina.
