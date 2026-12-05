@@ -12,7 +12,11 @@ from unittest.mock import patch
 from cryptobot_lab import auto_sync
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.futures_client import BinanceFuturesClient
-from cryptobot_lab.history_sync import _to_futures_trade, sync_binance_history
+from cryptobot_lab.history_sync import (
+    _candidate_symbols,
+    _to_futures_trade,
+    sync_binance_history,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +277,33 @@ class ToFuturesTradeTests(unittest.TestCase):
         order.update(overrides)
         return order
 
+    def test_to_futures_trade_converts_order_fields(self):
+        # Portado de test_history_sync.py: conversão campo a campo
+        # (símbolo em maiúsculas, is_entry, id, taxa e data).
+        order = {
+            "order_id": "999",
+            "symbol": "ethusdt",
+            "side": "sell",
+            "quantity": 1.5,
+            "price": 2000.0,
+            "quote_qty": 3000.0,
+            "fee_quote": 3.0,
+            "time": 1_700_000_000_000,
+            "is_maker": True,
+            "position_side": "LONG",
+            "commission": 3.0,
+            "commission_asset": "USDT",
+        }
+        trade = _to_futures_trade(order, "demo")
+
+        self.assertEqual(trade.symbol, "ETHUSDT")
+        self.assertEqual(trade.side, "sell")
+        self.assertFalse(trade.is_entry)
+        self.assertEqual(trade.exchange_order_id, "futures:demo:999")
+        self.assertEqual(trade.strategy_id, "binance")
+        self.assertEqual(trade.total_cost, 3.0)
+        self.assertTrue(trade.executed_at.startswith("2023-11-14"))
+
     def test_is_entry_for_long_short_and_close(self):
         long_entry = _to_futures_trade(self._order(), "demo")
         short_entry = _to_futures_trade(
@@ -328,6 +359,30 @@ class FuturesHistorySyncTests(unittest.TestCase):
             futures_client_factory=futures_factory,
         )
 
+    def test_sync_without_connected_accounts_reports_failure(self):
+        # Portado de test_history_sync.py: sem nenhuma conta configurada,
+        # o sync falha sem importar nada.
+        self.db.save_settings(Settings())
+        result = sync_binance_history(self.db)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["imported"], 0)
+        self.assertEqual(self.db.get_all_trades(), [])
+
+    def test_sync_imports_orders_from_both_accounts(self):
+        # Portado de test_history_sync.py: 3 ordens x 2 contas conectadas.
+        result = self._sync()
+        self.assertTrue(result["success"])
+        self.assertEqual(result["imported"], 6)
+        self.assertEqual(len(result["accounts"]), 2)
+        self.assertEqual(len(self.db.get_all_trades(limit=50)), 6)
+
+    def test_candidate_symbols_include_strategy_and_common(self):
+        # Portado de test_history_sync.py: sem cobertura equivalente aqui.
+        symbols = _candidate_symbols(self.db)
+        self.assertIn("BTCUSDT", symbols)
+        self.assertIn("ETHUSDT", symbols)
+        self.assertEqual(len(symbols), len(set(symbols)))
+
     def test_imports_futures_fills_without_duplicating(self):
         first = self._sync()
         second = self._sync()
@@ -343,8 +398,19 @@ class FuturesHistorySyncTests(unittest.TestCase):
     def test_futures_prefix_is_namespaced_per_environment(self):
         self._sync()
         ids = {t.exchange_order_id for t in self.db.get_all_trades(limit=50)}
-        self.assertIn("futures:demo:111", ids)
-        self.assertIn("futures:testnet:111", ids)
+        # Conjunto exato: 3 ordens x 2 contas (era o teste de metadados do
+        # arquivo antigo, com 2 ordens — portado para as 3 ordens do fake).
+        self.assertEqual(
+            ids,
+            {
+                "futures:demo:111",
+                "futures:demo:112",
+                "futures:demo:113",
+                "futures:testnet:111",
+                "futures:testnet:112",
+                "futures:testnet:113",
+            },
+        )
         # Sem Spot: nenhum id antigo "demo:111" é criado.
         self.assertNotIn("demo:111", ids)
         self.assertNotIn("testnet:111", ids)

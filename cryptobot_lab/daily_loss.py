@@ -210,5 +210,12 @@ def daily_loss_status(
         realized_today=realized_today,
         loss_today=loss_today,
         total_equity=total_equity,
-        hit=loss_today >= limit,
+        # Uma só comparação, em daily_limit_hit: a trava aqui e nos testes
+        # nunca mais diverge.
+        hit=daily_limit_hit(
+            realized_today,
+            total_equity,
+            settings.daily_loss_pct,
+            settings.daily_loss_profit_share_pct,
+        ),
     )

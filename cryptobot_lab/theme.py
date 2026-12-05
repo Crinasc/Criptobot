@@ -659,62 +659,17 @@ def chart_container(title: str, unit: str, values: list[float], dates: list[str]
 
 
 def transaction_table(transactions: list[dict]) -> None:
-    """Tabela de transações no padrão do frame financeiro."""
+    """Tabela de transações no padrão do frame financeiro.
+
+    O markup (colunas, ordem e valores) é o mesmo de
+    ``_transaction_table_markup`` — uma só versão para a tabela não
+    divergir entre a página de transações e o card do dashboard.
+    """
     if not transactions:
         empty_state("📋", "Nenhuma transação", "As transações aparecerão aqui quando o robô operar.")
         return
 
-    rows = []
-    for tx in transactions:
-        side = tx.get("side", "buy")
-        side_text = "Compra" if side == "buy" else "Venda"
-        pnl = tx.get("pnl", 0)
-        pnl_class = "positive" if pnl >= 0 else "negative"
-        pnl_sign = "+" if pnl >= 0 else "−"
-        if tx.get("is_imported") and not tx.get("pnl_known"):
-            pnl_html = '<span class="muted">—</span>'
-        else:
-            pnl_html = escape(f"{pnl_sign}{_brl_number(abs(pnl))}")
-        status = tx.get("status", "closed")
-        status_html = (
-            '<span class="bn-badge">Em andamento</span>'
-            if status == "active"
-            else '<span class="muted">Encerrada</span>'
-        )
-        rows.append(
-            f"""<tr>
-                <td class="num muted">{escape(str(tx.get("time", "")))}</td>
-                <td class="pair">{escape(str(tx.get("pair", "")))}</td>
-                <td>{escape(side_text)}</td>
-                <td class="num align-right">{escape(str(tx.get("price", tx.get("entry", ""))))}</td>
-                <td class="num align-right">{escape(str(tx.get("quantity", "")))}</td>
-                <td class="num align-right">{escape(str(tx.get("total_usdt", "")))}</td>
-                <td class="num align-right muted">{escape(str(tx.get("fee", "")))}</td>
-                <td class="result {pnl_class} align-right">{pnl_html}</td>
-                <td class="status-cell">{status_html}</td>
-            </tr>"""
-        )
-
-    render_html(
-        f"""<div class="bn-table-scroll">
-            <table class="bn-table">
-                <colgroup>
-                    <col style="width: 8%"><col style="width: 10%"><col style="width: 8%"><col style="width: 12%">
-                    <col style="width: 12%"><col style="width: 12%"><col style="width: 10%"><col style="width: 14%"><col style="width: 14%">
-                </colgroup>
-                <thead><tr>
-                    <th style="padding-left: 10px;">Horário</th><th>Par</th><th>Lado</th>
-                    <th style="text-align: right;">Preço (USDT)</th>
-                    <th style="text-align: right;">Quantidade</th>
-                    <th style="text-align: right;">Total (USDT)</th>
-                    <th style="text-align: right;">Taxa</th>
-                    <th style="text-align: right;">Resultado (USDT)</th>
-                    <th class="status-cell">Status</th>
-                </tr></thead>
-                <tbody>{"".join(rows)}</tbody>
-            </table>
-        </div>"""
-    )
+    render_html(_transaction_table_markup(transactions))
 
 
 def transactions_card(transactions: list[dict], date_label: str = "", theme: str = "light", page: str = "visao") -> None:

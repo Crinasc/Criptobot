@@ -14,7 +14,7 @@ from typing import Any
 
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.futures_client import BinanceFuturesClient
-from cryptobot_lab.history_sync import sync_binance_history
+from cryptobot_lab.history_sync import sync_binance_history, validated_accounts
 
 # Intervalos de atualização automática. Saldo curto para a tela acompanhar a conta.
 HISTORY_TTL_SECONDS = 120
@@ -33,33 +33,6 @@ _workers: dict[str, threading.Thread] = {}
 _force: set[str] = set()
 _stop: set[str] = set()
 _logger = logging.getLogger("cryptobot_lab")
-
-
-def validated_accounts(settings: Settings) -> list[str]:
-    """Ambientes (demo/testnet) efetivamente validados por um teste de conexão.
-
-    A validação é feita só no Futures: no Demo vale a chave do Demo
-    (``binance_api_key``, a mesma do Futures Demo); no Testnet valem as
-    chaves Futures próprias (``futures_api_key``).
-    """
-    accounts = []
-    if (
-        settings.futures_connected
-        and settings.futures_last_checked_at
-        and (
-            (settings.futures_api_key and settings.futures_api_secret)
-            or (settings.binance_api_key and settings.binance_api_secret)
-        )
-    ):
-        accounts.append("demo")
-    if (
-        settings.futures_connected
-        and settings.futures_api_key
-        and settings.futures_api_secret
-        and settings.futures_last_checked_at
-    ):
-        accounts.append("testnet")
-    return accounts
 
 
 def _due(state: Any, key: str, ttl: int) -> bool:
