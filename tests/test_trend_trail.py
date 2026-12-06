@@ -92,6 +92,10 @@ class TrendTrailTests(unittest.TestCase):
         signal = self.strategy.on_candle_closed(self._breakout_candle("up"))
 
         self.assertEqual(signal.type, SignalType.BUY)
+        # Lote 8: a estratégia só decide — sozinha, não abre posição.
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
+        result = self.engine.execute_decision("trend_trail", "BTCUSDT", signal)
+        self.assertTrue(result.success)
         position = self.db.get_open_position("trend_trail")
         self.assertIsNotNone(position)
         self.assertEqual(position.side, "long")
@@ -105,6 +109,10 @@ class TrendTrailTests(unittest.TestCase):
         signal = self.strategy.on_candle_closed(self._breakout_candle("down"))
 
         self.assertEqual(signal.type, SignalType.SELL)
+        # Lote 8: a estratégia só decide — sozinha, não abre posição.
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
+        result = self.engine.execute_decision("trend_trail", "BTCUSDT", signal)
+        self.assertTrue(result.success)
         position = self.db.get_open_position("trend_trail")
         self.assertIsNotNone(position)
         self.assertEqual(position.side, "short")
@@ -186,6 +194,8 @@ class TrendTrailTests(unittest.TestCase):
         )
 
         self.assertEqual(signal.type, SignalType.BUY)
+        result = self.engine.execute_decision("trend_trail", "BTCUSDT", signal)
+        self.assertTrue(result.success)
         self.assertIsNotNone(self.db.get_open_position("trend_trail"))
 
     def test_fresh_htf_candle_restores_expired_direction(self):
@@ -205,6 +215,8 @@ class TrendTrailTests(unittest.TestCase):
         )
 
         self.assertEqual(signal.type, SignalType.BUY)
+        result = self.engine.execute_decision("trend_trail", "BTCUSDT", signal)
+        self.assertTrue(result.success)
         self.assertIsNotNone(self.db.get_open_position("trend_trail"))
 
 

@@ -1,31 +1,32 @@
-"""Carteira simulada e motor de execução de operações."""
+"""Motor de trading: orquestra decidir, autorizar e executar.
+
+O motor já não envia ordens nem decide sozinho (Lote 8):
+
+- a estratégia DECIDE (sinal de compra/venda/segurar);
+- o porteiro (``core/risk.py``) AUTORIZA ou trava a entrada;
+- o executor (``core/execution.py``) ENVIA a ordem, confere a execução
+  e registra o que executou de verdade.
+
+O motor orquestra esse caminho (``execute_decision`` / ``execute_buy`` /
+``execute_sell``), cuida da carteira simulada
+(``SimulatedWalletManager``), da reconciliação com a Binance e do
+trailing stop. A carteira simulada ainda vive aqui — extraí-la é
+trabalho de outro lote.
+"""
 
 import logging
-import uuid
-from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any, Callable
 
-from cryptobot_lab.simulation.cost_calculator import CostCalculator, CostBreakdown
-from cryptobot_lab.core.daily_loss import daily_loss_status
+from cryptobot_lab.core.execution import ExecutionResult, OrderExecutor, _trade_cost
+from cryptobot_lab.core.risk import RiskGate, RiskState
 from cryptobot_lab.data.database import Database, Position, Trade, SimulatedWallet as DBWallet
+from cryptobot_lab.simulation.cost_calculator import CostBreakdown, CostCalculator
 
+# ExecutionResult e _trade_cost vivem em core/execution.py; este módulo
+# os reexporta para quem já importava daqui (testes, telas).
+__all__ = ["ExecutionResult", "SimulatedWalletManager", "ExecutionEngine", "remaining_entry_cost"]
 
-@dataclass(frozen=True)
-class ExecutionResult:
-    """Resultado de uma tentativa de execução."""
-    success: bool
-    message: str
-    position: Position | None = None
-    trade: Trade | None = None
-    wallet: DBWallet | None = None
-    cost_breakdown: CostBreakdown | None = None
-
-
-def _trade_cost(trade: Trade) -> float:
-    """Custo total da execução, com compatibilidade para registros antigos."""
-    return float(trade.total_cost or trade.fee or 0.0)
 
 
 def remaining_entry_cost(position: Position, trades: list[Trade]) -> float:
@@ -39,7 +40,6 @@ def remaining_entry_cost(position: Position, trades: list[Trade]) -> float:
     # Compatibilidade com posições legadas que não têm trade de entrada.
     closed_costs = sum(_trade_cost(trade) for trade in trades if not trade.is_entry)
     return max(0.0, float(position.fees_paid) - closed_costs)
-
 
 class SimulatedWalletManager:
     """Gerencia a carteira simulada (saldo, posições, P&L)."""
@@ -152,7 +152,6 @@ class SimulatedWalletManager:
         self.db.save_wallet(updated, record_event=False)
         return updated
 
-
 class ExecutionEngine:
     """Motor de execução simulada e de ordens na Binance Demo/Testnet."""
 
@@ -167,371 +166,155 @@ class ExecutionEngine:
         self.cost_calculator_factory = cost_calculator_factory
         self.futures_client_factory = futures_client_factory
         self.logger = logging.getLogger("cryptobot_lab.core.engine")
+        # Lote 8: o porteiro (risco) e o executor (ordens) são os donos
+        # de suas partes; o motor só orquestra e delega.
+        self.risk_gate = RiskGate(database)
+        self.executor = OrderExecutor(
+            database,
+            self.wallet_manager,
+            cost_calculator_factory=cost_calculator_factory,
+            futures_client_factory=futures_client_factory,
+        )
+
+    def _gate_entry(self, symbol: str, settings) -> ExecutionResult | None:
+        """Passa a entrada pelo porteiro único de risco.
+
+        Retorna o ExecutionResult de falha quando o porteiro trava, ou
+        None quando a entrada pode seguir para o executor. Fechamentos
+        nunca passam por aqui.
+        """
+        decision = self.risk_gate.authorize_entry(symbol=symbol, settings=settings)
+        if decision.allowed:
+            return None
+        self.logger.warning("Nova entrada bloqueada: %s", decision.reason)
+        return ExecutionResult(False, decision.reason)
+
 
     def _daily_loss_block(self, settings) -> ExecutionResult | None:
         """Bloqueio de NOVAS entradas quando o limite de perda do dia bateu.
 
-        Retorna o ExecutionResult de falha (mensagem em pt-BR) ou None
-        quando a entrada pode seguir. Só os caminhos de abertura chamam
-        este método: fechamentos por stop/trailing/manual nunca passam por
-        aqui. Se a checagem falhar por erro inesperado, registra warning e
-        NÃO bloqueia (fail-open com log), para um erro de leitura não travar
-        a operação.
+        Compatibilidade (Lote 8): delega ao porteiro único de risco
+        (``RiskGate``), que avalia a regra diária de ``daily_loss.py``.
+        Só os caminhos de abertura chamavam este método: fechamentos por
+        stop/trailing/manual nunca passam por aqui.
         """
-        try:
-            status = daily_loss_status(self.db, settings)
-        except Exception as exc:  # pragma: no cover - erro de leitura do banco
-            self.logger.warning(
-                "Não foi possível verificar o limite de perda do dia: %s", exc
-            )
-            return None
-        if not status.hit:
-            return None
-        message = (
-            "Limite de perda do dia atingido: perda de "
-            f"{status.loss_today:.2f} USDT no dia (limite de {status.limit:.2f} USDT). "
-            "Novas entradas bloqueadas até o fim do dia (UTC); posições abertas "
-            "continuam protegidas pelo stop."
-        )
-        self.logger.warning("Nova entrada bloqueada: %s", message)
-        return ExecutionResult(False, message)
+        decision = self.risk_gate.evaluate(settings)
+        if (
+            decision.state is RiskState.REDUCE_ONLY
+            and decision.daily_status is not None
+            and decision.daily_status.hit
+        ):
+            self.logger.warning("Nova entrada bloqueada: %s", decision.reason)
+            return ExecutionResult(False, decision.reason)
+        return None
+
 
     def _unprotected_open_position(self, symbol: str) -> Position | None:
         """Posição aberta do símbolo sem stop (stop_price <= 0), se houver.
 
-        Vale para qualquer estratégia, inclusive posição externa
-        importada (strategy_id="binance").
+        Compatibilidade (Lote 8): delega ao porteiro único de risco.
         """
-        for item in self.db.get_open_positions():
-            if item.symbol == symbol and item.stop_price <= 0:
-                return item
-        return None
+        return self.risk_gate._unprotected_open_position(symbol)
+
 
     def _unprotected_block(self, symbol: str) -> ExecutionResult | None:
         """Bloqueio de NOVAS entradas com posição aberta SEM STOP (S2.6).
 
-        Retorna o ExecutionResult de falha ou None quando a entrada pode
-        seguir. Só os caminhos de abertura chamam este método: fechar
-        uma posição nunca passa por aqui. Enquanto houver posição aberta
-        no símbolo sem stop, nenhuma entrada nova no símbolo é aceita —
-        o robô não entra em novas operações enquanto houver posição sem
-        proteção. A trava do símbolo (1 posição por símbolo) já
-        bloquearia por outro motivo; este bloqueio é explícito, com
-        mensagem clara sobre como resolver.
+        Compatibilidade (Lote 8): delega ao porteiro único de risco. Só
+        os caminhos de abertura chamavam este método: fechar uma posição
+        nunca passa por aqui. (O porteiro também avalia a regra diária;
+        aqui só interessa a trava de posição sem stop, por isso o filtro
+        pela mensagem — a regra diária tem método próprio.)
         """
-        unprotected = self._unprotected_open_position(symbol)
-        if unprotected is None:
+        decision = self.risk_gate.authorize_entry(symbol=symbol)
+        if decision.allowed or "SEM STOP" not in decision.reason:
             return None
-        message = (
-            f"Entrada bloqueada: existe uma posição aberta em {symbol} SEM "
-            f"STOP (#{unprotected.id}, estratégia "
-            f"'{unprotected.strategy_id}'). Feche a posição na Binance ou "
-            "crie um stop para ela por lá; novas entradas em "
-            f"{symbol} só voltam depois que a posição estiver protegida."
-        )
-        self.logger.warning("Nova entrada bloqueada: %s", message)
-        return ExecutionResult(False, message)
+        self.logger.warning("Nova entrada bloqueada: %s", decision.reason)
+        return ExecutionResult(False, decision.reason)
+
+
+    # ---------- delegações ao executor (Lote 8) ----------
+    # Estes métodos vivem em OrderExecutor; o motor mantém
+    # delegações finas porque a reconciliação e os testes
+    # ainda usam estes nomes.
 
     def _entry_fee_share(self, position: Position, quantity: float) -> float:
-        """Parte dos custos de entrada que pertence à quantidade encerrada.
-
-        Usa as taxas reais das ordens de compra gravadas para a posição. Sem
-        isso, o P&L realizado da posição ficava maior que o P&L da corretora.
-        """
-        if quantity <= 0:
-            return 0.0
-        try:
-            entry_trades = [
-                trade
-                for trade in self.db.get_trades_for_position(position.id)
-                if trade.is_entry
-            ]
-        except Exception:
-            entry_trades = []
-        entry_costs = sum(_trade_cost(trade) for trade in entry_trades)
-        # A fração usa a quantidade TOTAL comprada, não a quantidade restante:
-        # em fechamentos parciais a taxa de entrada seria cobrada duas vezes.
-        entry_quantity = sum(trade.quantity for trade in entry_trades)
-        if entry_quantity <= 0:
-            entry_quantity = position.quantity
-        if entry_quantity <= 0 or entry_costs <= 0:
-            return 0.0
-        return entry_costs * min(1.0, quantity / entry_quantity)
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._entry_fee_share(position, quantity)
 
     def _recalc_unrealized_pnl(self) -> float:
-        """P&L não realizado agregado das posições ainda abertas (NF4).
-
-        Após um fechamento parcial, o unrealized guardado na carteira fica
-        defasado se for mantido como estava: ele ainda reflete a quantidade
-        anterior ao fechamento. Recalcula a partir das posições restantes e
-        do preço atual registrado de cada uma. Deve ser chamado depois de
-        gravar a posição atualizada no banco.
-        """
-        open_positions = self.db.get_open_positions()
-        return sum(
-            self.wallet_manager._unrealized_for(
-                item, item.current_price or item.avg_entry_price
-            )
-            for item in open_positions
-        )
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._recalc_unrealized_pnl()
 
     def _build_futures_client(self, settings):
-        """Cria o cliente USD-M Futures (Demo ou Testnet)."""
-        if self.futures_client_factory is not None:
-            return self.futures_client_factory(settings)
-        from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
-
-        return BinanceFuturesClient(settings)
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._build_futures_client(settings)
 
     @staticmethod
     def _round_price(price: float, tick_size: float) -> float:
-        if tick_size <= 0:
-            return price
-        d = Decimal(str(price))
-        tick = Decimal(str(tick_size))
-        return float((d // tick) * tick)
+        """Delegação ao executor (Lote 8)."""
+        return OrderExecutor._round_price(price, tick_size)
 
     def _get_cost_calculator(self, symbol: str) -> CostCalculator | None:
-        if self.cost_calculator_factory:
-            return self.cost_calculator_factory(symbol)
-        return None
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._get_cost_calculator(symbol)
 
     def _round_qty(self, qty: float, step_size: float = 0.00001) -> float:
-        """Arredonda quantidade para step size da Binance (padrão 0.00001 para BTC)."""
-        if step_size <= 0:
-            return qty
-        d = Decimal(str(qty))
-        step = Decimal(str(step_size))
-        return float((d // step) * step)
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._round_qty(qty, step_size)
 
     @staticmethod
     def _order_time(timestamp_ms) -> str:
-        """Converte o transactTime (ms) da Binance em ISO UTC."""
-        if not timestamp_ms:
-            return ""
-        try:
-            return datetime.fromtimestamp(int(timestamp_ms) / 1000, tz=timezone.utc).isoformat(
-                timespec="seconds"
-            )
-        except (TypeError, ValueError, OSError):
-            return ""
+        """Delegação ao executor (Lote 8)."""
+        return OrderExecutor._order_time(timestamp_ms)
 
-    # ---------- idempotência e verificação de ordens (C3) ----------
     @staticmethod
     def _new_client_order_id() -> str:
-        """Id único por tentativa de ordem: "nxb" + 32 hex (35 caracteres).
-
-        Válido na Binance (só letras/números, até 36 caracteres). Cada
-        tentativa gera um id novo, então um reenvio nunca é confundido com
-        a tentativa anterior.
-        """
-        return "nxb" + uuid.uuid4().hex
+        """Delegação ao executor (Lote 8)."""
+        return OrderExecutor._new_client_order_id()
 
     @staticmethod
     def _fill_is_usable(fill: dict) -> bool:
-        """True só se a ordem executou alguma coisa.
-
-        Aceita FILLED e PARTIALLY_FILLED com executed_qty > 0. Status
-        ausente (respostas antigas) mantém o comportamento legado
-        (vale executed_qty > 0). NEW/EXPIRED/CANCELED/REJECTED nunca valem.
-        """
-        status = str(fill.get("status") or "").upper()
-        executed = float(fill.get("executed_qty") or 0)
-        if status in ("FILLED", "PARTIALLY_FILLED", ""):
-            return executed > 0
-        return False
+        """Delegação ao executor (Lote 8)."""
+        return OrderExecutor._fill_is_usable(fill)
 
     def _checked_fill(self, fill: dict, label: str) -> tuple[dict | None, str]:
-        """Valida o status do fill; parcial registra só o executado.
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._checked_fill(fill, label)
 
-        Retorna (fill, "") se utilizável, ou (None, mensagem) se a ordem
-        não executou nada — nesse caso nenhuma posição é criada.
-        """
-        status = str(fill.get("status") or "").upper()
-        if status == "PARTIALLY_FILLED" and float(fill.get("executed_qty") or 0) > 0:
-            self.logger.warning(
-                f"Ordem {label} parcialmente executada "
-                f"({fill['executed_qty']} executados); o restante continua vivo "
-                "na Binance e NÃO foi registrado como executado."
-            )
-            return fill, ""
-        if not self._fill_is_usable(fill):
-            return None, (
-                f"Ordem {label} não executou (status {status or 'desconhecido'}); "
-                "nenhuma posição foi criada."
-            )
-        return fill, ""
+    def _resolve_order_after_error(self, client, symbol: str, client_order_id: str, base_asset: str, quote_asset: str) -> dict | None:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._resolve_order_after_error(client, symbol, client_order_id, base_asset, quote_asset)
 
-    def _resolve_order_after_error(
-        self, client, symbol: str, client_order_id: str, base_asset: str, quote_asset: str
-    ) -> dict | None:
-        """Após falha/timeout no envio, verifica se a ordem executou na Binance.
-
-        Consulta pela clientOrderId e devolve o fill normalizado se a ordem
-        for encontrada, ou None se não for encontrada / não for possível
-        consultar. Nunca levanta exceção nem envia outra ordem.
-        """
-        if not client_order_id:
-            return None
-        get_order = getattr(client, "get_order", None)
-        if get_order is None:
-            return None
-        try:
-            result = get_order(symbol, client_order_id=client_order_id)
-        except Exception as exc:
-            self.logger.warning(
-                f"Falha ao consultar ordem {client_order_id} após erro de envio: {exc}"
-            )
-            return None
-        if not isinstance(result, dict) or not result.get("success"):
-            if isinstance(result, dict) and result.get("not_found"):
-                self.logger.info(
-                    f"Ordem {client_order_id} não encontrada na Binance após erro "
-                    "de envio: não executou."
-                )
-            else:
-                message = result.get("message") if isinstance(result, dict) else result
-                self.logger.warning(
-                    f"Não foi possível consultar a ordem {client_order_id} após "
-                    f"erro de envio: {message}"
-                )
-            return None
-        try:
-            return client.parse_order_fill(result["order"], base_asset, quote_asset)
-        except Exception as exc:
-            self.logger.warning(
-                f"Falha ao interpretar a ordem {client_order_id} consultada: {exc}"
-            )
-            return None
-
-    def _place_and_resolve_fill(
-        self, client, place_call, symbol: str, base_asset: str, quote_asset: str, label: str
-    ) -> tuple[dict | None, str]:
-        """Envia uma ordem com clientOrderId único e devolve (fill, erro).
-
-        ``place_call`` recebe o clientOrderId gerado e retorna o dict do
-        cliente. Se o envio falhar (timeout/rede), tenta resolver pela
-        clientOrderId antes de desistir: ordem executada vira sucesso com a
-        quantidade executada; ordem encontrada como NEW não gera segunda
-        ordem — o chamador só recebe a falha.
-        """
-        client_order_id = self._new_client_order_id()
-        try:
-            placed = place_call(client_order_id)
-        except Exception as exc:
-            placed = {"success": False, "message": str(exc)}
-        if placed.get("success"):
-            fill = client.parse_order_fill(
-                placed["order"], base_asset, quote_asset
-            )
-            fill["client_order_id"] = client_order_id
-            return self._checked_fill(fill, label)
-        fill = self._resolve_order_after_error(
-            client, symbol, client_order_id, base_asset, quote_asset
-        )
-        if fill is None:
-            return None, placed.get("message", f"Falha ao enviar ordem ({label}).")
-        fill["client_order_id"] = client_order_id
-        if self._fill_is_usable(fill):
-            self.logger.warning(
-                f"Ordem {label} {client_order_id} executou apesar do erro no "
-                f"envio; recuperada via consulta (status {fill.get('status')}, "
-                f"executado {fill.get('executed_qty')}). Nenhuma segunda ordem "
-                "foi enviada."
-            )
-            return self._checked_fill(fill, label)
-        return None, (
-            f"Ordem {label} encontrada na Binance com status "
-            f"{fill.get('status') or 'desconhecido'} e nada executado; nenhuma "
-            "segunda ordem foi enviada."
-        )
+    def _place_and_resolve_fill(self, client, place_call, symbol: str, base_asset: str, quote_asset: str, label: str) -> tuple[dict | None, str]:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._place_and_resolve_fill(client, place_call, symbol, base_asset, quote_asset, label)
 
     @staticmethod
     def _new_stop_client_algo_id() -> str:
-        """Id único por tentativa de stop: "nxbs" + 32 hex (36 caracteres).
+        """Delegação ao executor (Lote 8)."""
+        return OrderExecutor._new_stop_client_algo_id()
 
-        Válido como clientAlgoId na Binance (só letras/números, até 36
-        caracteres). A mesma tentativa reusa o mesmo id em todas as
-        retentativas; uma nova tentativa de stop gera um id novo.
-        """
-        return "nxbs" + uuid.uuid4().hex
+    def _find_created_stop(self, client, symbol: str, client_algo_id: str) -> dict | None:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._find_created_stop(client, symbol, client_algo_id)
 
-    def _find_created_stop(
-        self, client, symbol: str, client_algo_id: str
-    ) -> dict | None:
-        """Procura nos stops abertos o stop com este clientAlgoId (N1).
+    def _place_stop_market_with_retry(self, client, symbol: str, side: str, stop_price: float, attempts: int = 2) -> dict:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._place_stop_market_with_retry(client, symbol, side, stop_price, attempts)
 
-        Devolve o stop encontrado ou None. Nunca levanta exceção nem
-        envia ordem: qualquer falha na consulta vira log e a retentativa
-        segue (o pior caso é o comportamento antigo, de criar outro).
-        """
-        get_open = getattr(client, "get_open_algo_orders", None)
-        if get_open is None:
-            return None
-        try:
-            result = get_open(symbol)
-        except Exception as exc:
-            self.logger.warning(
-                f"Falha ao consultar stops abertos antes de retentar: {exc}"
-            )
-            return None
-        if not isinstance(result, dict) or not result.get("success"):
-            return None
-        for order in result.get("orders") or []:
-            if str(order.get("clientAlgoId") or "") == client_algo_id:
-                return order
-        return None
+    def _cancel_own_futures_stop(self, client, position: Position) -> tuple[bool, str]:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._cancel_own_futures_stop(client, position)
 
-    def _place_stop_market_with_retry(
-        self, client, symbol: str, side: str, stop_price: float, attempts: int = 2
-    ) -> dict:
-        """Envia STOP_MARKET com uma retentativa (NF9) e sem duplicar (N1).
+    def _replace_futures_stop(self, settings, position: Position, new_stop: float) -> tuple[bool, str, float, str]:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._replace_futures_stop(settings, position, new_stop)
 
-        Toda a tentativa usa o mesmo clientAlgoId. Se o envio falhar,
-        antes de retentar o motor consulta os stops abertos: se o stop
-        já foi criado (resposta perdida no envio), reutiliza o existente
-        em vez de criar outro stop closePosition para a mesma posição.
-        """
-        client_algo_id = self._new_stop_client_algo_id()
-        last: dict = {"success": False, "message": "stop não enviado"}
-        for attempt in range(attempts):
-            try:
-                result = client.place_stop_market(
-                    symbol, side, stop_price, client_algo_id=client_algo_id
-                )
-            except Exception as exc:
-                result = {"success": False, "message": str(exc)}
-            if result.get("success"):
-                return result
-            last = result
-            if attempt + 1 < attempts:
-                reused = self._find_created_stop(client, symbol, client_algo_id)
-                if reused is not None:
-                    self.logger.warning(
-                        "Stop %s já estava criado na Binance (resposta "
-                        "perdida no envio); reutilizado em vez de criar "
-                        "outro.",
-                        reused.get("algoId") or reused.get("orderId") or "?",
-                    )
-                    return {"success": True, "order": reused, "reused": True}
-                self.logger.warning(
-                    f"Envio do stop falhou ({result.get('message')}); retentando "
-                    "uma vez."
-                )
-        return last
+    def _record_unprotected_futures_position(self, settings, strategy_id: str, symbol: str, side: str, fill: dict, remaining_qty: float, stop_price: float, reserved_margin: float, label: str) -> ExecutionResult:
+        """Delegação ao executor (Lote 8)."""
+        return self.executor._record_unprotected_futures_position(settings, strategy_id, symbol, side, fill, remaining_qty, stop_price, reserved_margin, label)
 
-    # ---------- reconciliação local x Binance (NF2) ----------
-    # Posições externas ("Binance como fonte da verdade"):
-    # uma posição que existe na Binance sem registro local é IMPORTADA com
-    # strategy_id="binance" e cost_breakdown {"source": "binance",
-    # "external": True}. Ela é um FATO vindo da corretora, não um plano
-    # local: nenhuma estratégia a gerencia (não existe estratégia com id
-    # "binance"), ela nunca herda stop nem motivo de entrada de estratégia,
-    # e o stop registrado é só o que a Binance já tem aberto (ou 0.0, sem
-    # stop na corretora). O preço de entrada do Futures é o entryPrice real
-    # da Binance. A carteira local continua sendo a contabilidade (nunca é
-    # sobrescrita pela reconciliação); o saldo da Binance é comparado e
-    # divergências viram alerta + evento.
 
     def _record_reconcile_event(self, description: str) -> None:
         """Registra a correção/divergência em app_events (visível no app).
@@ -1173,111 +956,6 @@ class ExecutionEngine:
         )
         self._record_reconcile_event(message)
 
-    def _record_unprotected_futures_position(
-        self,
-        settings,
-        strategy_id: str,
-        symbol: str,
-        side: str,
-        fill: dict,
-        remaining_qty: float,
-        stop_price: float,
-        reserved_margin: float,
-        label: str,
-    ) -> ExecutionResult:
-        """Registra localmente uma posição Futures viva na Binance, sem stop (NF3).
-
-        Usado quando o fechamento de segurança após falha de stop não foi
-        confirmado: a posição segue aberta (protegida só pelo stop local)
-        para o próximo ciclo tentar de novo. Ajusta a margem reservada ao
-        restante aberto. O P&L/taxas da parte eventualmente fechada não são
-        contabilizados aqui — ficam sinalizados no log crítico.
-        """
-        if remaining_qty <= 0:
-            self.wallet_manager.release_margin(reserved_margin, 0.0)
-            return ExecutionResult(
-                False,
-                "O stop não foi aceito e o fechamento de segurança não foi "
-                "confirmado como FILLED; nenhuma posição local foi registrada. "
-                "Verifique a posição manualmente na Binance Futures.",
-            )
-        executed = float(fill.get("executed_qty") or 0)
-        fee_share = (
-            fill["fee_quote"] * (remaining_qty / executed) if executed > 0 else 0.0
-        )
-        remaining_margin = remaining_qty * fill["avg_price"] + fee_share
-        excess = reserved_margin - remaining_margin
-        if excess > 0:
-            self.wallet_manager.release_margin(excess, 0.0)
-        now = self._order_time(fill.get("transact_time")) or datetime.now(
-            timezone.utc
-        ).isoformat(timespec="seconds")
-        position = Position(
-            id=0,
-            symbol=symbol,
-            side=side,
-            quantity=remaining_qty,
-            entry_price=fill["avg_price"],
-            avg_entry_price=fill["avg_price"],
-            current_price=fill["avg_price"],
-            stop_price=stop_price,
-            strategy_id=strategy_id,
-            status="open",
-            opened_at=now,
-            closed_at="",
-            realized_pnl=0.0,
-            fees_paid=fee_share,
-            exchange_stop_id="",
-        )
-        try:
-            position_id = self.db.create_position(position)
-            position = Position(**{**position.__dict__, "id": position_id})
-        except Exception as exc:
-            self.logger.exception("Posição Futures sem stop executada sem registro local")
-            return ExecutionResult(
-                False,
-                f"{label} executou a ordem {fill['order_id']}, o stop falhou e o "
-                f"fechamento de segurança não foi confirmado; o app não gravou a "
-                f"posição: {exc}. Feche manualmente na Binance Futures.",
-            )
-        trade = Trade(
-            id=0,
-            position_id=position_id,
-            symbol=symbol,
-            side="buy" if side == "long" else "sell",
-            quantity=remaining_qty,
-            price=fill["avg_price"],
-            fee=fee_share,
-            spread_cost=0.0,
-            slippage_cost=0.0,
-            total_cost=fee_share,
-            is_entry=True,
-            executed_at=now,
-            strategy_id=strategy_id,
-            cost_breakdown={
-                "mode": "futures_demo",
-                "order_id": fill["order_id"],
-                "client_order_id": fill.get("client_order_id", ""),
-                "note": "safety_close_unconfirmed",
-                "executed_qty": fill["executed_qty"],
-                "quote_qty": fill["quote_qty"],
-            },
-            exchange_order_id=f"futures:{fill['order_id']}",
-        )
-        self.db.create_trade(trade)
-        return ExecutionResult(
-            success=False,
-            message=(
-                f"O stop não foi aceito e o fechamento de segurança NÃO foi "
-                f"confirmado; {remaining_qty} {symbol} seguem abertos na Binance "
-                "SEM stop (posição registrada localmente, protegida só pelo stop "
-                "local)."
-            ),
-            position=position,
-            trade=trade,
-            wallet=self.db.load_wallet(),
-        )
-
     def _execute_futures_open(
         self,
         settings,
@@ -1573,28 +1251,6 @@ class ExecutionEngine:
             wallet=self.db.load_wallet(),
         )
 
-    def _cancel_own_futures_stop(self, client, position: Position) -> tuple[bool, str]:
-        """Cancela SÓ o stop da própria posição (NF1), com uma retentativa.
-
-        Retorna (True, "") se não havia stop registrado ou se o cancelamento
-        foi confirmado; (False, mensagem) caso contrário. Nunca cancela os
-        stops de outras posições no mesmo símbolo.
-        """
-        if not position.exchange_stop_id:
-            return True, ""
-        last: dict = {"success": False, "message": "cancelamento não enviado"}
-        for _attempt in range(2):
-            try:
-                result = client.cancel_algo_order(
-                    position.symbol, position.exchange_stop_id
-                )
-            except Exception as exc:
-                result = {"success": False, "message": str(exc)}
-            if result.get("success"):
-                return True, ""
-            last = result
-        return False, str(last.get("message", ""))
-
     def _execute_futures_close(
         self,
         settings,
@@ -1831,8 +1487,12 @@ class ExecutionEngine:
         """
         Executa uma compra simulada ou envia uma compra à conta de teste ativa.
 
-        - Sem posição aberta: abre LONG.
-        - Com posição SHORT aberta: fecha (total ou parcial) o SHORT.
+        - Sem posição aberta: abre LONG (passa pelo porteiro de risco).
+        - Com posição SHORT aberta: fecha (total ou parcial) o SHORT
+          (fechamento nunca passa pelo porteiro).
+
+        Orquestração (Lote 8): valida, consulta o porteiro e delega o
+        envio ao executor. Não envia ordem diretamente.
         """
         if price <= 0:
             return ExecutionResult(False, "Preço de referência deve ser positivo.")
@@ -1852,139 +1512,33 @@ class ExecutionEngine:
             )
 
         settings = self.db.load_settings()
-        # Trava do dia: só bloqueia ABERTURA (position is None). Fechar um
-        # short aberto nunca passa por aqui.
+        # Trava do porteiro: só bloqueia ABERTURA (position is None).
+        # Fechar um short aberto nunca passa por aqui.
         if position is None:
-            blocked = self._daily_loss_block(settings)
+            blocked = self._gate_entry(symbol, settings)
             if blocked is not None:
                 return blocked
-            blocked = self._unprotected_block(symbol)
-            if blocked is not None:
-                return blocked
-        if settings.execution_mode == "demo":
-            if position and position.side == "short":
-                return self._execute_futures_close(
-                    settings,
-                    position,
-                    price,
-                    quantity,
-                    close_position=quantity is None,
-                )
-            return self._execute_futures_open(
-                settings,
-                strategy_id,
-                symbol,
-                "long",
-                price,
-                quantity,
-                usdt_amount,
-                stop_price,
-            )
-
         if position and position.side == "short":
-            return self._close_short_position(
-                position, price, quantity, usdt_amount, is_maker=is_maker
-            )
-
-        if quantity is None and usdt_amount is not None:
-            quantity = usdt_amount / price
-        elif quantity is None:
-            return ExecutionResult(False, "Deve informar quantity ou usdt_amount")
-
-        quantity = self._round_qty(quantity)
-        if quantity <= 0:
-            return ExecutionResult(False, "Quantidade inválida após arredondamento.")
-
-        notional = quantity * price
-        can_open, msg = self.wallet_manager.can_open_position(notional)
-        if not can_open:
-            return ExecutionResult(False, msg)
-
-        cost_breakdown = None
-        calculator = self._get_cost_calculator(symbol)
-        total_cost = 0.0
-        fee = 0.0
-        spread_cost = 0.0
-        slippage_cost = 0.0
-
-        if calculator:
-            leg = calculator.calculate_single_leg(
-                price=price,
+            return self.executor.close_position(
+                settings,
+                position,
+                price,
                 quantity=quantity,
-                is_buy=True,
+                close_position=quantity is None,
+                usdt_amount=usdt_amount,
                 is_maker=is_maker,
             )
-            fee = leg["fee"]
-            spread_cost = leg["spread_cost"]
-            slippage_cost = leg["slippage_cost"]
-            total_cost = leg["total_cost"]
-            cost_breakdown = CostBreakdown(
-                gross_value=0.0,
-                buy_fee=fee,
-                sell_fee=0.0,
-                spread_cost=spread_cost,
-                slippage_cost=slippage_cost,
-                total_costs=total_cost,
-                net_profit=-total_cost,
-                entry_price=price,
-                exit_price=0.0,
-                quantity=quantity,
-                side="buy",
-                is_maker=is_maker,
-                commission_used=leg["commission_used"],
-                spread_pct_used=leg["spread_pct"],
-                slippage_pct_used=0.0,
-            )
-
-        required_margin = notional + total_cost
-        self.wallet_manager.reserve_margin(required_margin)
-
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        position = Position(
-            id=0,
-            symbol=symbol,
-            side="long",
+        return self.executor.open_long(
+            settings,
+            strategy_id,
+            symbol,
+            price,
             quantity=quantity,
-            entry_price=price,
-            avg_entry_price=price,
-            current_price=price,
+            usdt_amount=usdt_amount,
             stop_price=stop_price,
-            strategy_id=strategy_id,
-            status="open",
-            opened_at=now,
-            closed_at="",
-            realized_pnl=0.0,
-            fees_paid=total_cost,
+            is_maker=is_maker,
         )
-        position_id = self.db.create_position(position)
-        position = Position(**{**position.__dict__, "id": position_id})
 
-        trade = Trade(
-            id=0,
-            position_id=position_id,
-            symbol=symbol,
-            side="buy",
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            spread_cost=spread_cost,
-            slippage_cost=slippage_cost,
-            total_cost=total_cost,
-            is_entry=True,
-            executed_at=now,
-            strategy_id=strategy_id,
-            cost_breakdown=cost_breakdown.to_dict() if cost_breakdown else "",
-        )
-        self.db.create_trade(trade)
-
-        return ExecutionResult(
-            success=True,
-            message=f"Compra simulada: {quantity} {symbol} @ {price}",
-            position=position,
-            trade=trade,
-            wallet=self.db.load_wallet(),
-            cost_breakdown=cost_breakdown,
-        )
 
     def _close_short_position(
         self,
@@ -2115,67 +1669,92 @@ class ExecutionEngine:
         """
         Executa uma venda simulada ou envia uma venda à conta Futures de teste.
 
-        - Com posição LONG aberta: fecha (total ou parcial) o LONG.
-        - Sem posição aberta: abre SHORT (simulado ou Futures Demo).
+        - Com posição LONG aberta: fecha (total ou parcial) o LONG
+          (fechamento nunca passa pelo porteiro).
+        - Sem posição aberta: abre SHORT (passa pelo porteiro de risco).
+
+        Orquestração (Lote 8): valida, consulta o porteiro e delega o
+        envio ao executor. Não envia ordem diretamente.
         """
         settings = self.db.load_settings()
-        if settings.execution_mode == "demo":
-            position = self.db.get_open_position(strategy_id)
-            if position and position.side == "long":
-                return self._execute_futures_close(
-                    settings,
-                    position,
-                    price,
-                    quantity,
-                    close_position,
-                )
-            if position and position.side == "short":
-                return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
-            # Trava do dia: só bloqueia a ABERTURA de short. Fechar um
-            # long aberto (acima) nunca passa por aqui.
-            blocked = self._daily_loss_block(settings)
-            if blocked is not None:
-                return blocked
-            blocked = self._unprotected_block(symbol)
-            if blocked is not None:
-                return blocked
-            return self._execute_futures_open(
-                settings,
-                strategy_id,
-                symbol,
-                "short",
-                price,
-                quantity,
-                None,
-                stop_price,
-            )
-
         position = self.db.get_open_position(strategy_id)
         if position and position.side == "long":
-            return self._close_long_position(position, price, quantity, close_position, is_maker)
+            return self.executor.close_position(
+                settings,
+                position,
+                price,
+                quantity=quantity,
+                close_position=close_position,
+                is_maker=is_maker,
+            )
         if position and position.side == "short":
             return ExecutionResult(False, "Já existe posição short aberta para esta estratégia.")
-        if stop_price <= 0:
-            return ExecutionResult(
-                False,
-                "Operação recusada: toda entrada precisa de stop loss.",
-            )
-        if stop_price <= price:
-            return ExecutionResult(
-                False,
-                "Operação recusada: em uma entrada short, o stop precisa ficar acima do preço.",
-            )
-        # Trava do dia: só bloqueia a ABERTURA de short. Fechar um long
-        # aberto (acima) nunca passa por aqui.
-        blocked = self._daily_loss_block(settings)
+        if settings.execution_mode != "demo":
+            if stop_price <= 0:
+                return ExecutionResult(
+                    False,
+                    "Operação recusada: toda entrada precisa de stop loss.",
+                )
+            if stop_price <= price:
+                return ExecutionResult(
+                    False,
+                    "Operação recusada: em uma entrada short, o stop precisa ficar acima do preço.",
+                )
+        # Trava do porteiro: só bloqueia a ABERTURA de short. Fechar um
+        # long aberto (acima) nunca passa por aqui.
+        blocked = self._gate_entry(symbol, settings)
         if blocked is not None:
             return blocked
-        blocked = self._unprotected_block(symbol)
-        if blocked is not None:
-            return blocked
-        return self._open_simulated_short(
-            strategy_id, symbol, price, quantity, stop_price, is_maker
+        return self.executor.open_short(
+            settings,
+            strategy_id,
+            symbol,
+            price,
+            quantity=quantity,
+            stop_price=stop_price,
+            is_maker=is_maker,
         )
+
+    def execute_decision(self, strategy_id: str, symbol: str, signal) -> ExecutionResult:
+        """Executa a decisão de uma estratégia (o motor orquestra — Lote 8).
+
+        A estratégia só decide (``Signal`` com tipo, preço, quantidade e
+        stop); quem executa é o motor: a entrada passa pelo porteiro de
+        risco e vai ao executor; o fechamento vai direto ao executor.
+        Sinais NONE/UPDATE_STOP não executam nada.
+        """
+        # Import local: strategy.py importa este módulo (ExecutionEngine).
+        from cryptobot_lab.core.strategy import SignalType
+
+        if signal.type is SignalType.BUY:
+            return self.execute_buy(
+                strategy_id,
+                symbol,
+                signal.price,
+                signal.quantity or None,
+                stop_price=signal.stop_price,
+            )
+        if signal.type is SignalType.SELL:
+            return self.execute_sell(
+                strategy_id,
+                symbol,
+                signal.price,
+                signal.quantity or None,
+                stop_price=signal.stop_price,
+            )
+        if signal.type is SignalType.CLOSE:
+            position = self.db.get_open_position(strategy_id)
+            if position is None:
+                return ExecutionResult(False, "Sem posição aberta para fechar.")
+            if position.side == "long":
+                return self.execute_sell(
+                    strategy_id, symbol, signal.price, close_position=True
+                )
+            return self.execute_buy(
+                strategy_id, symbol, signal.price, quantity=position.quantity
+            )
+        return ExecutionResult(False, "Sinal sem execução (NONE/UPDATE_STOP).")
+
 
     def _open_simulated_short(
         self,
@@ -2412,7 +1991,6 @@ class ExecutionEngine:
             cost_breakdown=cost_breakdown,
         )
 
-
     def update_position_price(self, strategy_id: str, current_price: float) -> Position | None:
         """Atualiza preço atual da posição e P&L não realizado.
 
@@ -2444,77 +2022,6 @@ class ExecutionEngine:
         self.wallet_manager.update_unrealized_pnl(unrealized)
 
         return updated
-
-    def _replace_futures_stop(
-        self, settings, position: Position, new_stop: float
-    ) -> tuple[bool, str, float, str]:
-        """Cria o novo STOP_MARKET antes de cancelar o antigo, sem ficar sem proteção."""
-        try:
-            client = self._build_futures_client(settings)
-            if not client.is_configured():
-                return False, "Chaves da API Futures não configuradas.", new_stop, ""
-            filters = client.get_symbol_filters(position.symbol)
-            if filters.get("success"):
-                new_stop = self._round_price(new_stop, filters["data"]["tick_size"])
-            stop_side = "SELL" if position.side == "long" else "BUY"
-            # Mesmo helper da abertura/fechamento: clientAlgoId único por
-            # tentativa e reuso do stop já criado se a resposta se perder
-            # (N1), para o trailing não criar um segundo stop.
-            created = self._place_stop_market_with_retry(
-                client, position.symbol, stop_side, new_stop
-            )
-            if not created.get("success"):
-                return False, created.get("message", "Falha ao criar novo stop."), new_stop, ""
-            order = created.get("order", {})
-            new_stop_id = str(order.get("algoId") or order.get("orderId") or "")
-            if position.exchange_stop_id:
-                # NF10: o cancelamento do stop antigo é retentado uma vez;
-                # se persistir, o trailing NÃO é dado como aplicado — tenta
-                # desfazer o stop novo para voltar ao estado anterior.
-                cancelled, cancel_error = self._cancel_own_futures_stop(
-                    client, position
-                )
-                if not cancelled:
-                    rollback_ok = False
-                    if new_stop_id:
-                        try:
-                            rollback = client.cancel_algo_order(
-                                position.symbol, new_stop_id
-                            )
-                            rollback_ok = bool(rollback.get("success"))
-                        except Exception:
-                            rollback_ok = False
-                    if rollback_ok:
-                        self.logger.error(
-                            f"Trailing stop NÃO aplicado: o stop antigo "
-                            f"{position.exchange_stop_id} não pôde ser cancelado "
-                            f"({cancel_error}); o novo stop {new_stop_id} foi "
-                            "desfeito e o stop antigo continua valendo."
-                        )
-                        return (
-                            False,
-                            "O stop antigo não pôde ser cancelado; o trailing "
-                            "não foi aplicado.",
-                            new_stop,
-                            "",
-                        )
-                    self.logger.error(
-                        f"Trailing stop NÃO aplicado com segurança: o stop antigo "
-                        f"{position.exchange_stop_id} não pôde ser cancelado "
-                        f"({cancel_error}) e o novo stop {new_stop_id} também não "
-                        "pôde ser desfeito; dois stops closePosition podem "
-                        "coexistir. Verifique manualmente na Binance."
-                    )
-                    return (
-                        False,
-                        "O stop antigo não pôde ser cancelado; o trailing não "
-                        "foi aplicado com segurança.",
-                        new_stop,
-                        new_stop_id,
-                    )
-            return True, "", new_stop, new_stop_id
-        except Exception as exc:
-            return False, str(exc), new_stop, ""
 
     def update_trailing_stop(self, strategy_id: str, new_stop: float) -> Position | None:
         """Atualiza trailing stop (só avança a favor da posição)."""
