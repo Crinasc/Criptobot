@@ -48,11 +48,13 @@ class FakeFuturesClient:
         self.raise_on_place = False  # envio levanta exceção (timeout)
         self.get_order_status = None  # status que get_order devolve
         self.binance_position_amt = 0.0
+        self.binance_position_symbol = "BTCUSDT"
         self.binance_entry_price = 50000.0
         self.binance_mark_price = 50000.0
         self.binance_update_time = 1_700_000_000_000
         self.free_usdt = 10000.0
         self.open_stops = []  # [{"algoId": int, "triggerPrice": float}]
+        self.open_stops_symbol = "BTCUSDT"
         self.fail_cancel_ids = set()  # algoIds cujo cancelamento falha
         self.cancel_failures_remaining = 0
         self.lose_first_stop_response = False
@@ -134,6 +136,22 @@ class FakeFuturesClient:
         return {"success": True, "order": dict(order)}
 
     def get_position(self, symbol):
+        # Lote 10 — Multi-moedas: a posição da Binance é por símbolo.
+        # O fake devolve a posição configurada só no símbolo dela
+        # (padrão BTCUSDT, como os testes antigos assumiam); nos outros
+        # símbolos não há posição. Testes multi-moedas podem apontar
+        # ``binance_position_symbol`` para outra moeda.
+        if symbol != self.binance_position_symbol:
+            return {
+                "success": True,
+                "data": {
+                    "symbol": symbol,
+                    "positionAmt": "0",
+                    "entryPrice": "0",
+                    "markPrice": str(self.binance_mark_price),
+                    "updateTime": self.binance_update_time,
+                },
+            }
         return {
             "success": True,
             "data": {
@@ -146,6 +164,11 @@ class FakeFuturesClient:
         }
 
     def get_open_algo_orders(self, symbol):
+        # Lote 10 — Multi-moedas: os stops abertos também são por
+        # símbolo (mesma regra da posição: só o símbolo configurado
+        # — padrão BTCUSDT — enxerga os stops do fake).
+        if symbol != self.open_stops_symbol:
+            return {"success": True, "orders": []}
         return {"success": True, "orders": list(self.open_stops)}
 
     def place_market_order(

@@ -7,7 +7,7 @@ from datetime import datetime
 import streamlit as st
 
 from cryptobot_lab.app_restart import request_restart
-from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.data.database import Database, Settings, normalize_symbols
 from cryptobot_lab.ui.engine_manager import restart_engine, running_engine
 from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 from cryptobot_lab.ui.theme import kv_card, page_title, section_header, theme_options_block
@@ -422,6 +422,66 @@ def _futures_settings(
                 st.rerun()
 
 
+def _symbols_settings(database: Database, settings_obj: Settings) -> None:
+    """Moedas operadas (Lote 10 — Multi-moedas).
+
+    A lista fica guardada no banco e é mudada aqui, sem mexer em
+    código. Uma posição aberta por moeda, sem limite de quantas juntas
+    — cada moeda tem seu próprio stop, trailing e pausa pós-stop.
+    Tirar uma moeda com posição aberta é bloqueado (a posição ficaria
+    sem gestão); feche a posição antes de tirar a moeda da lista.
+    """
+    st.divider()
+    section_header(
+        "Moedas operadas",
+        "O robô opera estas moedas com a mesma estratégia (trend_trail)",
+    )
+    st.warning(
+        "Atenção ao risco: com risco de 2% por operação, até 5 posições "
+        "abertas podem perder cerca de 10% juntas num único movimento "
+        "(as moedas caem juntas), porque a regra de perda do dia só "
+        "trava NOVAS entradas — não impede as posições já abertas de "
+        "bater no stop ao mesmo tempo. A exposição total também pode "
+        "passar de 20% quando várias posições estão abertas, porque o "
+        "teto de 20% vale por entrada, não no total."
+    )
+    current = ", ".join(settings_obj.symbols)
+    new_text = st.text_input(
+        "Moedas (separadas por vírgula)",
+        value=current,
+        help="Exemplo: BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, BNBUSDT. Para tirar uma moeda, apague-a da lista e salve.",
+        key="trading_symbols_input",
+    )
+    if st.button(
+        "Salvar moedas",
+        type="secondary",
+        use_container_width=True,
+        key="save_trading_symbols",
+    ):
+        if not new_text.strip():
+            st.error("Informe ao menos uma moeda para operar (ex.: BTCUSDT).")
+            return
+        new_symbols = normalize_symbols(new_text)
+        if list(new_symbols) == list(settings_obj.symbols):
+            st.info("A lista de moedas não mudou.")
+            return
+        try:
+            database.save_settings(
+                replace(settings_obj, symbols=tuple(new_symbols))
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        restart_engine(database)
+        st.session_state.pop("dashboard_data", None)
+        st.session_state["settings_flash"] = (
+            "success",
+            "Moedas atualizadas: " + ", ".join(new_symbols) + ". "
+            "O motor foi reiniciado e já vale para as próximas entradas.",
+        )
+        st.rerun()
+
+
 def _storage_and_restart_controls(database: Database, open_positions) -> None:
     """Bloco de armazenamento local e reinícios."""
     st.divider()
@@ -496,4 +556,5 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
         getattr(st, kind)(message)
 
     _futures_settings(database, settings_obj, execution_context_locked)
+    _symbols_settings(database, settings_obj)
     _storage_and_restart_controls(database, open_positions)

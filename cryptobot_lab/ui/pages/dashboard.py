@@ -6,6 +6,7 @@ mostra 2 casas, como antes. Preços de mercado ao vivo chegam como
 float do motor e viram Decimal na fronteira, com ``to_money``.
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -71,6 +72,52 @@ def _prices_for_positions(database: Database) -> dict[str, float]:
     if engine is not None:
         prices.update(getattr(engine, "current_prices", {}) or {})
     return prices
+
+
+def _render_symbols_status(
+    database: Database, settings_now: Settings, open_positions: list, prices: dict[str, float]
+) -> None:
+    """Status por moeda (Lote 10 — Multi-moedas).
+
+    Uma linha por moeda da lista configurada: preço atual, posição
+    aberta (lado e entrada), pausa pós-stop ativa, ou sem posição. A
+    pausa é por moeda: um stop em BTC não trava as outras.
+    """
+    section_header(
+        "Moedas operadas",
+        "Uma posição aberta por moeda; cada moeda tem seu próprio stop, trailing e pausa pós-stop",
+    )
+    now_ms = int(time.time() * 1000)
+    current_candle_open = (now_ms // 300_000) * 300_000
+    for symbol in settings_now.symbols:
+        position = next(
+            (item for item in open_positions if item.symbol == symbol), None
+        )
+        mark = prices.get(symbol)
+        price_text = f"{_brl(mark)} USDT" if mark else "—"
+        last_stop = database.get_last_stop_exit_ms(symbol)
+        # A pausa trava o candle do stop e o seguinte, e libera no
+        # terceiro (ver strategy._stop_pause_blocked).
+        paused_until_ms = (last_stop + 2 * 300_000) if last_stop else 0
+        paused = bool(last_stop) and current_candle_open < paused_until_ms
+        if position is not None:
+            side = "Comprado" if position.side == "long" else "Vendido"
+            status = f"Posição aberta: {side} @ {_brl(position.avg_entry_price)}"
+        elif paused:
+            resume = datetime.fromtimestamp(
+                paused_until_ms / 1000, tz=timezone.utc
+            ).astimezone()
+            status = (
+                "Em pausa pós-stop: sem novas entradas até "
+                f"{resume.strftime('%H:%M')}"
+            )
+        else:
+            status = "Sem posição — operando"
+        with st.container(border=True):
+            symbol_col, price_col, status_col = st.columns([1, 1, 2])
+            symbol_col.markdown(f"**{symbol}**")
+            price_col.metric("Preço atual", price_text)
+            status_col.markdown(status)
 
 
 def _render_open_positions(
@@ -331,6 +378,10 @@ def dashboard(
 
         if open_positions:
             _render_open_positions(open_positions, position_prices, database)
+
+        _render_symbols_status(
+            database, settings_now, open_positions, position_prices
+        )
 
         period = _period_from_query()
         period_days = {"7D": 7, "30D": 30, "90D": 90}.get(period)

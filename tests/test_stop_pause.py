@@ -417,8 +417,10 @@ class StopPauseTests(unittest.TestCase):
         position = self._open_long()
         stop_ts = BASE_TS + 131 * CANDLE_5M
         self._stop_out(position, stop_ts)
-        # A hora do stop ficou gravada no banco.
-        self.assertEqual(self.db.load_settings().last_stop_exit_ms, stop_ts)
+        # A hora do stop ficou gravada no banco, POR MOEDA (Lote 10:
+        # a pausa do BTC vive em symbol_stop_exits, não mais na coluna
+        # global legada — um stop em BTC não trava as outras moedas).
+        self.assertEqual(self.db.get_last_stop_exit_ms("BTCUSDT"), stop_ts)
         # "Reinicia o app": estratégia nova no mesmo banco.
         restarted = TrendTrailStrategy(self.db, self.engine)
         self.assertEqual(restarted._last_stop_exit_ts, stop_ts)

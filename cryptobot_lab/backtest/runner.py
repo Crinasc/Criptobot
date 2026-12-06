@@ -256,14 +256,14 @@ def simulated_clock():
 # ---------------------------------------------------------------------------
 
 
-def fetch_klines(interval: str, start_ms: int, end_ms: int) -> list[Candle]:
+def fetch_klines(interval: str, start_ms: int, end_ms: int, symbol: str = SYMBOL) -> list[Candle]:
     """Busca todos os candles no intervalo, paginando (limite 1500)."""
     step = INTERVAL_MS[interval]
     candles: list[Candle] = []
     cursor = start_ms
     while cursor < end_ms:
         url = (
-            f"{KLINES_BASE}?symbol={SYMBOL}&interval={interval}&limit=1500"
+            f"{KLINES_BASE}?symbol={symbol}&interval={interval}&limit=1500"
             f"&startTime={cursor}&endTime={end_ms}"
         )
         req = urllib.request.Request(
@@ -295,12 +295,12 @@ def fetch_klines(interval: str, start_ms: int, end_ms: int) -> list[Candle]:
     return candles
 
 
-def fetch_window() -> tuple[list[Candle], list[Candle]]:
+def fetch_window(symbol: str = SYMBOL) -> tuple[list[Candle], list[Candle]]:
     """Busca a janela fixa de 30 dias + aquecimento, nos dois timeframes."""
     end_ms = int(WINDOW_END.timestamp() * 1000)
     start_ms = end_ms - (DAYS * 24 * 12 + WARMUP_5M + 288) * 300_000
-    kl5 = fetch_klines("5m", start_ms, end_ms)
-    kl15 = fetch_klines("15m", start_ms, end_ms)
+    kl5 = fetch_klines("5m", start_ms, end_ms, symbol=symbol)
+    kl15 = fetch_klines("15m", start_ms, end_ms, symbol=symbol)
     # Corta para exatamente 30 dias operados (8640 candles de 5m) + 300
     # de aquecimento.
     kl5 = kl5[-(DAYS * 24 * 12 + WARMUP_5M):]
@@ -331,6 +331,7 @@ class _OpenTrade:
 class BacktestResult:
     """Tudo que o relatório precisa, já calculado pelo runner."""
 
+    symbol: str = SYMBOL
     records: list[dict] = field(default_factory=list)
     events: list[dict] = field(default_factory=list)
     equity_curve: list[dict] = field(default_factory=list)
@@ -369,6 +370,7 @@ class BacktestResult:
             return round(float(to_money(value)), 2)
 
         return {
+            "symbol": self.symbol,
             "records": [
                 {
                     **r,
@@ -458,6 +460,7 @@ def run_backtest(
     initial_equity: Decimal = INITIAL_EQUITY,
     warmup: int = WARMUP_5M,
     in_sample_days: int = IN_SAMPLE_DAYS,
+    symbol: str = SYMBOL,
 ) -> BacktestResult:
     """Roda a trend_trail real sobre os candles dados e devolve o resultado.
 
@@ -465,9 +468,11 @@ def run_backtest(
     direção. O motor é o ``ExecutionEngine`` de verdade, em modo
     Simulado, com a regra diária e o porteiro de risco ligados — a
     única diferença para o ao vivo é o relógio simulado e o banco
-    temporário.
+    temporário. ``symbol`` (Lote 10 — Multi-moedas) é a moeda deste
+    backtest: cada moeda roda separada, com seu próprio banco
+    temporário e patrimônio inicial.
     """
-    result = BacktestResult()
+    result = BacktestResult(symbol=symbol)
     result.window_start_ts = candles_5m[0].timestamp
     result.window_end_ts = candles_5m[-1].timestamp
     result.candles_5m = len(candles_5m)
@@ -492,7 +497,7 @@ def run_backtest(
             )
         )
         engine = ExecutionEngine(db)
-        strategy = TrendTrailStrategy(db, engine)
+        strategy = TrendTrailStrategy(db, engine, symbol=symbol)
         strategy.entries_enabled = False
         result.sizing = {
             "risk_per_trade_pct": strategy._num("risk_per_trade_pct", 2.0),
@@ -568,7 +573,7 @@ def run_backtest(
         def check_stop(candle: Candle) -> None:
             """Fecha no stop se o candle tocou nele, como o motor real."""
             nonlocal open_trade
-            pos = db.get_open_position(STRATEGY_ID)
+            pos = db.get_open_position(STRATEGY_ID, symbol)
             if not pos or pos.stop_price <= 0:
                 return
             hit = (
@@ -631,7 +636,7 @@ def run_backtest(
                     strategy.entries_enabled = True
                     print(
                         "Início da operação (após aquecimento): "
-                        f"{fmt_ts(candle.timestamp)} | BTC {candle.close:.2f} | "
+                        f"{fmt_ts(candle.timestamp)} | {symbol} {candle.close:.2f} | "
                         f"direção 15m: {strategy._htf_trend or 'indefinida'}"
                     )
                 check_stop(candle)
@@ -640,11 +645,11 @@ def run_backtest(
                 sig = strategy.on_candle_closed(candle)
                 if sig.type in (SignalType.BUY, SignalType.SELL, SignalType.CLOSE):
                     if sig.type == SignalType.CLOSE:
-                        open_pos = db.get_open_position(STRATEGY_ID)
+                        open_pos = db.get_open_position(STRATEGY_ID, symbol)
                         if open_pos is not None:
                             close_reasons[open_pos.id] = "close"
                         outcome = engine.execute_decision(
-                            STRATEGY_ID, SYMBOL, sig
+                            STRATEGY_ID, symbol, sig
                         )
                         result.closes_close += 1
                         if outcome.success and "Inversão: " in outcome.message:
@@ -666,13 +671,14 @@ def run_backtest(
                     else:
                         signals[sig.type.name] += 1
                         outcome = engine.execute_decision(
-                            STRATEGY_ID, SYMBOL, sig
+                            STRATEGY_ID, symbol, sig
                         )
                         events.append(
                             {
                                 "quando": fmt_ts(candle.timestamp),
                                 "evento": (
-                                    f"ENTRADA {sig.type.name} {sig.quantity} BTC @ "
+                                    f"ENTRADA {sig.type.name} {sig.quantity} "
+                                    f"{symbol.replace('USDT', '')} @ "
                                     f"{sig.price:.2f} stop {sig.stop_price:.2f} | "
                                     f"{sig.reason} | {outcome.message}"
                                 ),
@@ -685,7 +691,7 @@ def run_backtest(
                             result.daily_blocks += 1
                     if outcome.success and outcome.position is not None:
                         strategy.confirm_entry(outcome.position)
-                        fresh = db.get_open_position(STRATEGY_ID)
+                        fresh = db.get_open_position(STRATEGY_ID, symbol)
                         if fresh is not None and fresh.status == "open":
                             open_trade = _OpenTrade(
                                 position_id=fresh.id,
@@ -694,7 +700,7 @@ def run_backtest(
                             )
                             entry_ts_by_id.setdefault(fresh.id, candle.timestamp)
                     sync_costs(close_dt)
-                engine.update_position_price(STRATEGY_ID, candle.close)
+                engine.update_position_price(STRATEGY_ID, candle.close, symbol=symbol)
                 wallet = db.load_wallet()
                 gross_equity = to_money(wallet.total_equity)
                 net_equity = gross_equity - cumulative_fees - cumulative_slippage
@@ -734,7 +740,7 @@ def run_backtest(
             peak = max(peak, point)
             worst_dd = min(worst_dd, point - peak)
         result.max_drawdown_gross = worst_dd
-        open_pos = db.get_open_position(STRATEGY_ID)
+        open_pos = db.get_open_position(STRATEGY_ID, symbol)
         if open_pos is not None:
             entry_fees, entry_slip = _position_costs(db, open_pos.id)
             result.open_position = {
@@ -758,7 +764,12 @@ def run_backtest(
 def main(argv: list[str] | None = None) -> int:
     """Busca os candles, roda o backtest, imprime e salva o relatório."""
     parser = argparse.ArgumentParser(
-        description="Backtest honesto de 30 dias (trend_trail, BTCUSDT)."
+        description="Backtest honesto de 30 dias (trend_trail, uma moeda por vez)."
+    )
+    parser.add_argument(
+        "--symbol",
+        default=SYMBOL,
+        help="moeda do backtest (ex.: BTCUSDT, ETHUSDT). Padrão: BTCUSDT.",
     )
     parser.add_argument(
         "--out",
@@ -766,16 +777,17 @@ def main(argv: list[str] | None = None) -> int:
         help="arquivo JSON onde o relatório será salvo",
     )
     args = parser.parse_args(argv)
+    symbol = str(args.symbol or SYMBOL).strip().upper()
 
-    print("Buscando candles reais da Binance Futures (testnet, público)...")
-    kl5, kl15 = fetch_window()
+    print(f"Buscando candles reais da Binance Futures (testnet, público) — {symbol}...")
+    kl5, kl15 = fetch_window(symbol=symbol)
     print(f"{len(kl5)} candles 5m, {len(kl15)} candles 15m")
     print(
         f"Período total: {fmt_ts(kl5[0].timestamp)} -> {fmt_ts(kl5[-1].timestamp)} | "
-        f"BTC início {kl5[0].close:.2f} fim {kl5[-1].close:.2f}"
+        f"{symbol} início {kl5[0].close:.2f} fim {kl5[-1].close:.2f}"
     )
 
-    result = run_backtest(kl5, kl15)
+    result = run_backtest(kl5, kl15, symbol=symbol)
     report = report_module.build_report(result)
     print()
     print(report_module.render_text(report))

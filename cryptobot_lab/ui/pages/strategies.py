@@ -84,6 +84,9 @@ def strategies(database: Database) -> None:
 
     # Render each strategy as a card
     supported = set(supported_strategy_ids())
+    # Lote 10 — Multi-moedas: a estratégia opera todas as moedas da
+    # lista configurada (uma instância por moeda), não só o par do seed.
+    configured_symbols = ", ".join(settings.symbols)
     for strategy in strategies_list:
         try:
             parameters = json.loads(strategy.parameters)
@@ -95,7 +98,11 @@ def strategies(database: Database) -> None:
         with st.container(border=True):
             head_col, toggle_col, delete_col = st.columns([4, 1, 1], vertical_alignment="center")
             with head_col:
-                st.markdown(f"**{strategy.name}**  ·  `{strategy.symbol}`  ·  {strategy.timeframe}")
+                st.markdown(f"**{strategy.name}**  ·  `{configured_symbols}`  ·  {strategy.timeframe}")
+                st.caption(
+                    "Uma posição aberta por moeda, sem limite de quantas "
+                    "juntas. A lista de moedas é mudada em Configurações."
+                )
             with toggle_col:
                 if is_supported:
                     enabled = st.toggle(
@@ -143,7 +150,7 @@ def strategies(database: Database) -> None:
             strategy_card(
                 name=strategy.name,
                 strategy_id=strategy.id,
-                symbol=strategy.symbol,
+                symbol=configured_symbols,
                 timeframe=strategy.timeframe,
                 enabled=is_supported and enabled,
                 parameters=parameters,
