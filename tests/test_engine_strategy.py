@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 from cryptobot_lab.data.database import Database, Settings, Position, Trade, SimulatedWallet
 from cryptobot_lab.core.indicators import ADX, Indicators, Candle, EMA, ATR
 from cryptobot_lab.core.engine import ExecutionEngine, SimulatedWalletManager, ExecutionResult
-from cryptobot_lab.core.strategy import EmaFlowStrategy, SupertrendSarStrategy, DonchianTurtleStrategy, Signal, SignalType
+from cryptobot_lab.core.strategy import Signal, SignalType, TrendTrailStrategy
 from cryptobot_lab.simulation.cost_calculator import CostCalculator, CommissionInfo, BookTickerInfo, DepthInfo
 
 
@@ -349,7 +349,7 @@ class StrategyTests(unittest.TestCase):
         self.engine = ExecutionEngine(
             self.db, cost_calculator_factory=lambda symbol: cost_calculator
         )
-        self.strategy = EmaFlowStrategy(self.db, self.engine)
+        self.strategy = TrendTrailStrategy(self.db, self.engine)
         
         # Aumenta capital
         wallet = self.db.load_wallet()
@@ -357,7 +357,7 @@ class StrategyTests(unittest.TestCase):
             from cryptobot_lab.core.engine import SimulatedWalletManager
             SimulatedWalletManager(self.db).set_initial_capital(100000.0)
         
-        # Pré-carrega candles para inicializar indicadores (ema_fast=9, ema_slow=21)
+        # Pré-carrega candles para inicializar indicadores (ema_fast=21, ema_slow=55)
         self._load_initial_candles()
     
     def _load_initial_candles(self):
@@ -381,7 +381,7 @@ class StrategyTests(unittest.TestCase):
         self.temp_dir.cleanup()
     
     def test_strategy_initialization(self):
-        self.assertEqual(self.strategy.strategy_id, "ema_flow")
+        self.assertEqual(self.strategy.strategy_id, "trend_trail")
         self.assertEqual(self.strategy.symbol, "BTCUSDT")
         self.assertTrue(self.strategy.entries_enabled)
         self.assertIsNone(self.strategy.position)
@@ -412,7 +412,7 @@ class StrategyTests(unittest.TestCase):
         engine = ExecutionEngine(
             db, cost_calculator_factory=lambda symbol: cost_calculator
         )
-        strategy = EmaFlowStrategy(db, engine)
+        strategy = TrendTrailStrategy(db, engine)
         
         # Tendência de baixa: EMA fast < EMA slow
         for i in range(60):
@@ -439,7 +439,7 @@ class StrategyTests(unittest.TestCase):
         self.assertIn(signal.type, [SignalType.NONE, SignalType.BUY])
     
     def test_position_management_stop_loss(self):
-        self.engine.execute_buy("ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
+        self.engine.execute_buy("trend_trail", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         self.strategy.load_state()
         self.assertIsNotNone(self.strategy.position)
 
@@ -452,13 +452,13 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(signal.type, SignalType.NONE)
 
         result = self.engine.execute_sell(
-            "ema_flow", "BTCUSDT", 49000.0, close_position=True
+            "trend_trail", "BTCUSDT", 49000.0, close_position=True
         )
         self.assertTrue(result.success)
-        self.assertIsNone(self.db.get_open_position("ema_flow"))
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
 
     def test_trailing_stop_uses_atr_distance(self):
-        self.engine.execute_buy("ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
+        self.engine.execute_buy("trend_trail", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         self.strategy.load_state()
 
         candle = Candle(
@@ -468,7 +468,7 @@ class StrategyTests(unittest.TestCase):
         signal = self.strategy.on_candle_closed(candle)
 
         self.assertEqual(signal.type, SignalType.NONE)
-        position = self.db.get_open_position("ema_flow")
+        position = self.db.get_open_position("trend_trail")
         self.assertIsNotNone(position)
         # O stop sobe, mas fica uma distância real abaixo do preço (ATR).
         self.assertGreater(position.stop_price, 49000.0)
@@ -476,60 +476,19 @@ class StrategyTests(unittest.TestCase):
 
     def test_atr_trailing_stop_updates_on_live_price(self):
         self.engine.execute_buy(
-            "ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0
+            "trend_trail", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0
         )
         self.strategy.load_state()
 
         signal = self.strategy.on_price_update(51000.0)
 
-        position = self.db.get_open_position("ema_flow")
+        position = self.db.get_open_position("trend_trail")
         self.assertEqual(signal.type, SignalType.UPDATE_STOP)
         self.assertGreater(position.stop_price, 49000.0)
         self.assertLess(position.stop_price, 51000.0)
 
-    def test_donchian_breakout_uses_previous_channel(self):
-        strategy = DonchianTurtleStrategy(self.db, self.engine)
-        strategy.entries_enabled = False
-
-        for index in range(50):
-            close = 50000.0 + index * 10.0
-            strategy.on_candle_closed(
-                Candle(
-                    timestamp=2_000_000_000_000 + index * 300_000,
-                    open=close - 5.0,
-                    high=close + 10.0,
-                    low=close - 10.0,
-                    close=close,
-                    volume=100.0,
-                )
-            )
-
-        previous_upper = strategy.indicators.get_values()["donchian_upper"]
-        breakout_close = previous_upper + 0.5
-        strategy.entries_enabled = True
-        signal = strategy.on_candle_closed(
-            Candle(
-                timestamp=2_000_000_000_000 + 50 * 300_000,
-                open=breakout_close - 5.0,
-                high=breakout_close + 10.0,
-                low=breakout_close - 10.0,
-                close=breakout_close,
-                volume=100.0,
-            )
-        )
-
-        self.assertEqual(signal.type, SignalType.BUY)
-        # Lote 8: a estratégia só decide — sozinha, não abre posição;
-        # quem executa é o motor (execute_decision).
-        self.assertIsNone(self.db.get_open_position("donchian_turtle"))
-        result = self.engine.execute_decision(
-            "donchian_turtle", "BTCUSDT", signal
-        )
-        self.assertTrue(result.success)
-        self.assertIsNotNone(self.db.get_open_position("donchian_turtle"))
-
     def test_position_stays_open_without_stop_hit(self):
-        self.engine.execute_buy("ema_flow", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
+        self.engine.execute_buy("trend_trail", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)
         self.strategy.load_state()
 
         for i in range(2):
@@ -540,7 +499,7 @@ class StrategyTests(unittest.TestCase):
             signal = self.strategy.on_candle_closed(candle)
             self.assertEqual(signal.type, SignalType.NONE)
 
-        self.assertIsNotNone(self.db.get_open_position("ema_flow"))
+        self.assertIsNotNone(self.db.get_open_position("trend_trail"))
 
 
 if __name__ == "__main__":

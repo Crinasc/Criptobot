@@ -468,77 +468,6 @@ class Database:
             if result.rowcount:
                 self._event(connection, "Sistema", "Carteira simulada inicializada com 10000 USDT.")
 
-            # Estratégias padrão são inseridas UMA vez. Depois disso, excluir
-            # uma estratégia é definitivo: ela não volta no próximo start.
-            seeded = connection.execute(
-                "SELECT strategies_seeded FROM settings WHERE id = 1"
-            ).fetchone()
-            if not seeded or not seeded["strategies_seeded"]:
-                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                defaults = [
-                    (
-                        "ema_flow",
-                        "Fluxo de Médias & Trilho Dinâmico",
-                        {
-                            "ema_fast": 9,
-                            "ema_slow": 21,
-                            "atr_period": 14,
-                            "volume_ma_period": 20,
-                            "atr_multiplier_stop": 1.5,
-                            "atr_multiplier_trailing": 2.0,
-                            "risk_per_trade_pct": 2.0,
-                            "max_position_pct": 15.0,
-                        },
-                    ),
-                    (
-                        "supertrend_sar",
-                        "SuperTrend + MACD Fluxo Contínuo",
-                        {
-                            "super_trend_period": 10,
-                            "super_trend_multiplier": 3.0,
-                            "macd_fast": 12,
-                            "macd_slow": 26,
-                            "macd_signal": 9,
-                            "atr_period": 14,
-                            "atr_multiplier_stop": 1.5,
-                            "risk_per_trade_pct": 2.0,
-                            "max_position_pct": 15.0,
-                        },
-                    ),
-                    (
-                        "donchian_turtle",
-                        "Rompimento Donchian + Chandelier Exit",
-                        {
-                            "donchian_period": 20,
-                            "atr_period": 14,
-                            "atr_multiplier_stop": 2.5,
-                            "trailing_atr_multiplier": 1.5,
-                            "risk_per_trade_pct": 2.0,
-                            "max_position_pct": 15.0,
-                        },
-                    ),
-                ]
-                for strategy_id, name, params in defaults:
-                    connection.execute(
-                        """INSERT OR IGNORE INTO strategies
-                           (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            strategy_id,
-                            name,
-                            0,
-                            "BTCUSDT",
-                            "5m",
-                            json.dumps(params),
-                            now,
-                            now,
-                        ),
-                    )
-                connection.execute(
-                    "UPDATE settings SET strategies_seeded = 1 WHERE id = 1"
-                )
-                self._event(connection, "Sistema", "Banco local inicializado.")
-
             # Estratégia principal nova: entra uma vez, mesmo em bancos antigos.
             # Depois disso, excluir continua sendo definitivo.
             trend_seeded = connection.execute(
@@ -582,6 +511,39 @@ class Database:
                 )
                 connection.execute(
                     "UPDATE settings SET trend_trail_seeded = 1 WHERE id = 1"
+                )
+
+            # Lote 9 — Decisão 3: só a trend_trail tem código no robô.
+            # Bancos antigos podem ter outra estratégia ATIVA (uma das
+            # removidas): nesse caso a trend_trail assume no lugar dela e
+            # as demais ficam desativadas, para o app não quebrar ao
+            # atualizar. A regra é genérica (qualquer id diferente de
+            # trend_trail), então vale também para ids desconhecidos.
+            # As linhas antigas continuam no banco — histórico e
+            # posições abertas são preservados, e dá para excluí-las na
+            # tela de Estratégias. Posição aberta de estratégia antiga
+            # continua protegida pelo stop, como antes.
+            active_other = connection.execute(
+                "SELECT COUNT(*) AS n FROM strategies "
+                "WHERE id <> 'trend_trail' AND enabled = 1"
+            ).fetchone()
+            if active_other and active_other["n"]:
+                connection.execute(
+                    "UPDATE strategies SET enabled = 0 "
+                    "WHERE id <> 'trend_trail'"
+                )
+                connection.execute(
+                    "UPDATE strategies SET enabled = 1 WHERE id = 'trend_trail'"
+                )
+                logger.warning(
+                    "Estratégia antiga estava ativa no banco e não tem "
+                    "mais código: a trend_trail assumiu no lugar dela."
+                )
+                self._event(
+                    connection,
+                    "Sistema",
+                    "Estratégia antiga substituída pela trend_trail "
+                    "(única estratégia do robô).",
                 )
 
     def load_settings(self) -> Settings:
