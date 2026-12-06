@@ -73,6 +73,7 @@ class StrategyBase(ABC):
         strategy_id: str,
         database: Database,
         engine: ExecutionEngine,
+        symbol: str | None = None,
     ):
         self.strategy_id = strategy_id
         self.db = database
@@ -90,8 +91,12 @@ class StrategyBase(ABC):
             and "stop_atr_multiplier" in self.params
         ):
             self.params["atr_multiplier_stop"] = self.params["stop_atr_multiplier"]
+        # Lote 10 — Multi-moedas: uma instância por (estratégia, moeda).
+        # O símbolo explícito (passado pelo motor) manda; sem ele, vale
+        # o da configuração da estratégia, como antes.
         self.symbol = (
-            (self.config.symbol if self.config else "")
+            (symbol or "").strip().upper()
+            or (self.config.symbol if self.config else "")
             or self.params.get("symbol")
             or "BTCUSDT"
         )
@@ -131,18 +136,17 @@ class StrategyBase(ABC):
 
     # ---------- estado ----------
     def load_state(self) -> None:
-        """Carrega a posição aberta do banco."""
-        self.position = self.db.get_open_position(self.strategy_id)
-        # Pausa pós-stop (Lote 9 — Decisão 2): a hora do último stop fica
-        # gravada no banco (``last_stop_exit_ms``), então a pausa sobrevive
-        # a reiniciar o app. Como o que fica gravado é o candle do stop
-        # (e não uma contagem regressiva), uma pausa antiga já nasce
-        # vencida sozinha — reiniciar 10 min depois de um stop não trava
-        # nada. Sem a coluna (banco muito antigo), a pausa recomeça do
-        # zero e só vale em memória.
+        """Carrega a posição aberta do banco (só desta moeda)."""
+        self.position = self.db.get_open_position(self.strategy_id, self.symbol)
+        # Pausa pós-stop (Lote 9 — Decisão 2, por moeda no Lote 10): a
+        # hora do último stop DESTA moeda fica gravada no banco
+        # (``symbol_stop_exits``), então a pausa sobrevive a reiniciar
+        # o app. Como o que fica gravado é o candle do stop (e não uma
+        # contagem regressiva), uma pausa antiga já nasce vencida
+        # sozinha — reiniciar 10 min depois de um stop não trava nada.
+        # Sem registro por moeda, vale a coluna global legada.
         try:
-            settings = self.db.load_settings()
-            last_stop = int(getattr(settings, "last_stop_exit_ms", 0) or 0)
+            last_stop = int(self.db.get_last_stop_exit_ms(self.symbol) or 0)
         except Exception:
             last_stop = 0
         if last_stop:
@@ -152,7 +156,7 @@ class StrategyBase(ABC):
     def _sync_position(self, candle: Candle) -> Optional[Position]:
         """Relê a posição e registra o candle em que ela foi encerrada."""
         was_open = self.position is not None or self._had_position
-        current = self.db.get_open_position(self.strategy_id)
+        current = self.db.get_open_position(self.strategy_id, self.symbol)
         if was_open and current is None:
             self._last_exit_ts = candle.timestamp
         self.position = current
@@ -189,7 +193,10 @@ class StrategyBase(ABC):
         self._had_position = False
         self.position = None
         try:
-            self.db.record_last_stop_exit(stop_candle_ts)
+            # Lote 10 — Multi-moedas: a pausa é POR MOEDA — o stop é
+            # gravado com o símbolo desta instância, então um stop em
+            # BTC não trava entradas em ETH.
+            self.db.record_last_stop_exit(stop_candle_ts, symbol=self.symbol)
         except Exception as exc:  # a pausa continua valendo em memória
             logger.warning(
                 "Não foi possível gravar a hora do último stop no banco "
@@ -435,7 +442,9 @@ class StrategyBase(ABC):
             return False
         new_stop = close - atr * multiplier
         if self.position.stop_price < new_stop < close:
-            updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
+            updated = self.engine.update_trailing_stop(
+                self.strategy_id, new_stop, symbol=self.symbol
+            )
             if updated is not None:
                 self.position = updated
                 # O stop gravado é Decimal (Lote 9 — Decisão 4) e o
@@ -459,7 +468,9 @@ class StrategyBase(ABC):
             return False
         new_stop = close + atr * multiplier
         if self.position.stop_price > new_stop > close:
-            updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
+            updated = self.engine.update_trailing_stop(
+                self.strategy_id, new_stop, symbol=self.symbol
+            )
             if updated is not None:
                 self.position = updated
                 # Ver _trail_stop: o stop gravado é Decimal e o new_stop
@@ -489,8 +500,9 @@ class TrendTrailStrategy(StrategyBase):
         database: Database,
         engine: ExecutionEngine,
         strategy_id: str = "trend_trail",
+        symbol: str | None = None,
     ):
-        super().__init__(strategy_id, database, engine)
+        super().__init__(strategy_id, database, engine, symbol=symbol)
         self.higher_timeframe = str(self.params.get("higher_timeframe") or "15m")
         self.indicators = Indicators(
             ema_fast_period=self._int("ema_fast", 21),
@@ -801,7 +813,7 @@ class TrendTrailStrategy(StrategyBase):
         )
 
     def on_price_update(self, price: float) -> Signal:
-        self.position = self.db.get_open_position(self.strategy_id)
+        self.position = self.db.get_open_position(self.strategy_id, self.symbol)
         if self.position is None:
             return Signal(SignalType.NONE, price)
         atr = self.indicators.atr.get_last() if self.indicators.atr else None
@@ -835,10 +847,18 @@ def supported_strategy_ids() -> list[str]:
 
 
 def build_strategy(
-    strategy_id: str, database: Database, engine: ExecutionEngine
+    strategy_id: str,
+    database: Database,
+    engine: ExecutionEngine,
+    symbol: str | None = None,
 ) -> Optional[StrategyBase]:
-    """Cria a estratégia pelo id. Retorna None quando o id não tem código."""
+    """Cria a estratégia pelo id. Retorna None quando o id não tem código.
+
+    ``symbol`` (Lote 10 — Multi-moedas) cria a instância daquela moeda:
+    o motor cria uma instância por moeda da lista configurada, cada uma
+    com seus próprios indicadores, posição e pausa pós-stop.
+    """
     cls = STRATEGY_CLASSES.get(strategy_id)
     if cls is None:
         return None
-    return cls(database, engine, strategy_id=strategy_id)
+    return cls(database, engine, strategy_id=strategy_id, symbol=symbol)

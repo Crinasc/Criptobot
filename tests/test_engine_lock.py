@@ -144,13 +144,13 @@ class UniqueOpenPositionTests(unittest.TestCase):
         self.assertEqual(len(open_positions), 1)
 
     def test_initialize_creates_unique_index_on_clean_db(self):
-        self.assertTrue(_has_index(self.db, "idx_positions_open_per_strategy"))
+        self.assertTrue(_has_index(self.db, "idx_positions_open_per_strategy_symbol"))
 
     def test_initialize_with_duplicate_does_not_break_and_logs(self):
         # Simula banco antigo com duplicata: tira o índice e insere duas
         # posições abertas para a mesma estratégia por SQL direto.
         with sqlite3.connect(str(self.db.path)) as connection:
-            connection.execute("DROP INDEX idx_positions_open_per_strategy")
+            connection.execute("DROP INDEX idx_positions_open_per_strategy_symbol")
             for _ in range(2):
                 connection.execute(
                     "INSERT INTO positions (symbol, side, quantity, entry_price,"
@@ -163,7 +163,7 @@ class UniqueOpenPositionTests(unittest.TestCase):
 
         # A inicialização NÃO quebra e registra o problema.
         self.db.initialize()
-        self.assertFalse(_has_index(self.db, "idx_positions_open_per_strategy"))
+        self.assertFalse(_has_index(self.db, "idx_positions_open_per_strategy_symbol"))
         self.assertTrue(
             any("mais de uma posição aberta" in text for text in _events(self.db))
         )
@@ -175,7 +175,7 @@ class UniqueOpenPositionTests(unittest.TestCase):
             Position(**{**stored.__dict__, "status": "closed"})
         )
         self.db.initialize()
-        self.assertTrue(_has_index(self.db, "idx_positions_open_per_strategy"))
+        self.assertTrue(_has_index(self.db, "idx_positions_open_per_strategy_symbol"))
 
 
 class EngineLockTests(unittest.TestCase):

@@ -134,9 +134,12 @@ class BackgroundEngine:
             cost_calculator_factory=self._cost_calculator_for_symbol,
         )
 
-        # Estratégias
+        # Estratégias: uma instância por (estratégia, moeda) — chave
+        # "trend_trail@BTCUSDT" (Lote 10 — Multi-moedas). Cada instância
+        # tem seus próprios indicadores, posição e pausa pós-stop, então
+        # uma moeda nunca interfere na outra.
         self.strategies: dict[str, StrategyBase] = {}
-        # Último candle já processado por estratégia (evita processar 2x)
+        # Último candle já processado por instância (evita processar 2x)
         self._strategy_last_ts: dict[str, int] = {}
 
         # Estado
@@ -430,20 +433,30 @@ class BackgroundEngine:
 
         return wrapped
 
+    @staticmethod
+    def _strategy_key(strategy_id: str, symbol: str) -> str:
+        """Chave de uma instância no motor: uma por (estratégia, moeda)."""
+        return f"{strategy_id}@{symbol}"
+
     # ==================== SINCRONIZAÇÃO COM O BANCO ====================
     def _sync_strategies(self):
         """
-        Reconcilia as estratégias do motor com o banco.
+        Reconcilia as instâncias do motor com o banco (Lote 10 — Multi-moedas).
+
+        Uma instância por (estratégia, moeda) da lista configurada:
 
         - Ativada e robô ligado: cria (se preciso) e libera novas entradas.
         - Ativada e robô desligado: mantém indicadores quentes, sem entradas.
         - Desativada com posição aberta: mantém gestão, bloqueia novas entradas.
         - Desativada sem posição: remove do motor.
+        - Moeda retirada da lista com posição aberta: continua sendo
+          gerenciada (stop/trailing) até fechar, sem novas entradas.
         """
         with self._lock:
             try:
                 settings = self.db.load_settings()
                 bot_enabled = settings.bot_enabled
+                configured_symbols = list(settings.symbols or ["BTCUSDT"])
                 if (
                     settings.binance_environment != self._market_environment
                 ):
@@ -456,6 +469,7 @@ class BackgroundEngine:
                     "Falha ao ler o controle global; novas entradas bloqueadas."
                 )
                 bot_enabled = False
+                configured_symbols = ["BTCUSDT"]
 
             try:
                 configs = {config.id: config for config in self.db.load_strategies()}
@@ -467,56 +481,84 @@ class BackgroundEngine:
                     strategy.entries_enabled = False
                 return
 
-            for strategy_id, config in configs.items():
-                existing = self.strategies.get(strategy_id)
-                allow_entries = config.enabled and bot_enabled
+            # Posições abertas por (estratégia, moeda): moeda com posição
+            # aberta continua sendo gerenciada mesmo fora da lista ou com
+            # a estratégia desativada — o stop/trailing não pode parar.
+            open_by_key: dict[str, Position] = {}
+            try:
+                for position in self.db.get_open_positions():
+                    open_by_key[
+                        self._strategy_key(position.strategy_id, position.symbol)
+                    ] = position
+            except Exception:
+                self.logger.exception(
+                    "Falha ao ler posições abertas; novas entradas bloqueadas."
+                )
+                open_by_key = {}
 
+            wanted_keys: set[str] = set()
+            for strategy_id, config in configs.items():
+                open_symbols = sorted(
+                    position.symbol
+                    for position in open_by_key.values()
+                    if position.strategy_id == strategy_id
+                )
                 if config.enabled:
+                    # Moedas da lista + moedas com posição aberta (ex.:
+                    # moeda retirada da lista com posição ainda aberta).
+                    run_symbols = list(
+                        dict.fromkeys(configured_symbols + open_symbols)
+                    )
+                else:
+                    run_symbols = open_symbols
+                for symbol in run_symbols:
+                    key = self._strategy_key(strategy_id, symbol)
+                    wanted_keys.add(key)
+                    existing = self.strategies.get(key)
+                    # Nova entrada só na moeda da lista, com estratégia
+                    # ativada e robô ligado. Moeda fora da lista (só
+                    # gestão de posição aberta) nunca abre entrada nova.
+                    allow_entries = (
+                        config.enabled
+                        and bot_enabled
+                        and symbol in configured_symbols
+                    )
                     if existing is None:
                         existing = self._create_strategy(
-                            config, entries_enabled=allow_entries
+                            config, entries_enabled=allow_entries, symbol=symbol
                         )
                         if existing is None:
                             continue
-                        self.strategies[strategy_id] = existing
+                        self.strategies[key] = existing
                     existing.entries_enabled = allow_entries
-                    continue
-
-                # Estratégia desativada.
-                open_position = self.db.get_open_position(strategy_id)
-                if open_position is None:
-                    if existing is not None:
-                        self.strategies.pop(strategy_id, None)
-                        self._strategy_last_ts.pop(strategy_id, None)
-                        self.logger.info(
-                            f"Estratégia {strategy_id} desativada e sem posição: removida do motor."
+                    if not config.enabled or symbol not in configured_symbols:
+                        # Gestão de posição aberta sem novas entradas:
+                        # recarrega a posição só se mudou; evita resetar
+                        # o trailing stop a cada ciclo de sincronização.
+                        open_position = open_by_key.get(key)
+                        if open_position is not None and (
+                            existing.position is None
+                            or existing.position.id != open_position.id
+                        ):
+                            existing.load_state()
+                        self.logger.debug(
+                            f"Estratégia {strategy_id} ({symbol}) sem novas "
+                            "entradas: gerenciando posição aberta."
                         )
-                    continue
 
-                # Posição aberta: continua protegida, mas sem novas entradas.
-                if existing is None:
-                    existing = self._create_strategy(config, entries_enabled=False)
-                    if existing is None:
-                        continue
-                    self.strategies[strategy_id] = existing
-                existing.entries_enabled = False
-                # Recarrega a posição só se mudou; evita resetar o trailing
-                # stop a cada ciclo de sincronização.
-                if existing.position is None or existing.position.id != open_position.id:
-                    existing.load_state()
-                self.logger.debug(
-                    f"Estratégia {strategy_id} desativada: gerenciando posição aberta sem novas entradas."
-                )
+            # Remove instâncias que não existem mais (estratégia excluída,
+            # moeda retirada da lista sem posição aberta, ...).
+            for key in list(self.strategies):
+                if key not in wanted_keys:
+                    self.strategies.pop(key, None)
+                    self._strategy_last_ts.pop(key, None)
+                    self.logger.info(
+                        f"Instância {key} removida do motor."
+                    )
 
-            # Remove estratégias que não existem mais na configuração.
-            for strategy_id in list(self.strategies):
-                if strategy_id not in configs:
-                    self.strategies.pop(strategy_id, None)
-                    self._strategy_last_ts.pop(strategy_id, None)
-
-    def _create_strategy(self, config, entries_enabled: bool = True):
-        """Cria uma estratégia, aquece os indicadores e avalia o último candle."""
-        strategy = self._build_strategy(config)
+    def _create_strategy(self, config, entries_enabled: bool = True, symbol: str | None = None):
+        """Cria uma instância da estratégia para uma moeda, aquece os indicadores e avalia o último candle."""
+        strategy = self._build_strategy(config, symbol=symbol)
         if strategy is None:
             if config.id not in self._unknown_strategies_warned:
                 self._unknown_strategies_warned.add(config.id)
@@ -531,10 +573,11 @@ class BackgroundEngine:
         if last_closed is not None:
             try:
                 signal = strategy.on_candle_closed(last_closed)
-                self._strategy_last_ts[strategy.strategy_id] = last_closed.timestamp
+                key = self._strategy_key(strategy.strategy_id, strategy.symbol)
+                self._strategy_last_ts[key] = last_closed.timestamp
                 if signal.type != SignalType.NONE:
                     self.logger.info(
-                        f"[{strategy.strategy_id}] Sinal inicial: {signal.type.value} "
+                        f"[{strategy.strategy_id} {strategy.symbol}] Sinal inicial: {signal.type.value} "
                         f"@ {signal.price} - {signal.reason}"
                     )
                     # A avaliação inicial também pode decidir uma entrada:
@@ -542,14 +585,14 @@ class BackgroundEngine:
                     self._execute_signal(strategy, signal)
             except Exception as e:
                 self.logger.exception(
-                    f"Erro ao avaliar o último candle para {strategy.strategy_id}: {e}"
+                    f"Erro ao avaliar o último candle para {strategy.strategy_id} {strategy.symbol}: {e}"
                 )
 
         return strategy
 
-    def _build_strategy(self, config):
+    def _build_strategy(self, config, symbol: str | None = None):
         try:
-            return build_strategy(config.id, self.db, self.engine)
+            return build_strategy(config.id, self.db, self.engine, symbol=symbol)
         except Exception as exc:
             self.logger.warning(f"Falha ao carregar estratégia {config.id}: {exc}")
             return None
@@ -567,7 +610,7 @@ class BackgroundEngine:
 
         try:
             klines = self._fetch_klines(
-                symbol=strategy.config.symbol,
+                symbol=strategy.symbol,
                 timeframe=strategy.config.timeframe or "5m",
                 limit=250,
             )
@@ -590,7 +633,7 @@ class BackgroundEngine:
                 break
 
         self.logger.info(
-            f"[{strategy.strategy_id}] Warm-up com {len(warm)} candles; "
+            f"[{strategy.strategy_id} {strategy.symbol}] Warm-up com {len(warm)} candles; "
             f"indicadores prontos={strategy.indicators.is_ready()}."
         )
         self._warm_up_higher_timeframe(strategy)
@@ -603,13 +646,13 @@ class BackgroundEngine:
             return
         try:
             klines = self._fetch_klines(
-                symbol=strategy.config.symbol,
+                symbol=strategy.symbol,
                 timeframe=higher,
                 limit=250,
             )
         except Exception as e:
             self.logger.warning(
-                f"Falha ao buscar histórico {higher} para {strategy.strategy_id}: {e}"
+                f"Falha ao buscar histórico {higher} para {strategy.strategy_id} {strategy.symbol}: {e}"
             )
             return
         if len(klines) < 2:
@@ -619,7 +662,7 @@ class BackgroundEngine:
             strategy.on_higher_timeframe_candle(self._candle_from_kline(kline))
         strategy._htf_last_ts = int(closed[-1][0])
         self.logger.info(
-            f"[{strategy.strategy_id}] Warm-up {higher} com {len(closed)} candles; "
+            f"[{strategy.strategy_id} {strategy.symbol}] Warm-up {higher} com {len(closed)} candles; "
             f"direção={getattr(strategy, '_htf_trend', '') or 'indefinida'}."
         )
 
@@ -735,7 +778,9 @@ class BackgroundEngine:
                 price = prices.get(position.symbol)
                 if price is None:
                     continue
-                self.engine.update_position_price(position.strategy_id, price)
+                self.engine.update_position_price(
+                    position.strategy_id, price, symbol=position.symbol
+                )
 
             # Stop é a última linha de defesa: roda a cada polling de preço,
             # inclusive entre candles.
@@ -781,10 +826,11 @@ class BackgroundEngine:
                 continue
             # Não aplica retroativamente um stop que a própria estratégia acabou
             # de mover com base neste candle (caso de warm-up no restart).
+            strategy_key = self._strategy_key(position.strategy_id, position.symbol)
             if (
-                position.strategy_id in self.strategies
+                strategy_key in self.strategies
                 and candle.timestamp
-                <= self._strategy_last_ts.get(position.strategy_id, 0)
+                <= self._strategy_last_ts.get(strategy_key, 0)
             ):
                 continue
             hit = (
@@ -832,7 +878,9 @@ class BackgroundEngine:
                 f"Posição #{position.id} encerrada ({reason}) @ {price}: {result.message}"
             )
             self._missing_stop_warned.discard(position.id)
-            strategy = self.strategies.get(position.strategy_id)
+            strategy = self.strategies.get(
+                self._strategy_key(position.strategy_id, position.symbol)
+            )
             if strategy is not None:
                 strategy.position = None
                 # Lote 9 — Decisão 2: avisar o stop é o que marca a saída
@@ -969,25 +1017,26 @@ class BackgroundEngine:
                         f"{strategy.strategy_id}: {e}"
                     )
 
-            for strategy_id, strategy in list(self.strategies.items()):
+            for key, strategy in list(self.strategies.items()):
                 if strategy.symbol != symbol or strategy.timeframe != timeframe:
                     continue
                 # Já processou este candle (ex.: avaliação inicial ao ativar)?
-                if candle.timestamp <= self._strategy_last_ts.get(strategy_id, 0):
+                if candle.timestamp <= self._strategy_last_ts.get(key, 0):
                     continue
                 try:
                     signal = strategy.on_candle_closed(candle)
-                    self._strategy_last_ts[strategy_id] = candle.timestamp
+                    self._strategy_last_ts[key] = candle.timestamp
                     if signal.type != SignalType.NONE:
                         self.logger.info(
-                            f"[{strategy_id}] Sinal: {signal.type.value} "
+                            f"[{strategy.strategy_id} {strategy.symbol}] Sinal: {signal.type.value} "
                             f"@ {signal.price} - {signal.reason}"
                         )
                     # Lote 8: a estratégia só decide; quem executa é o motor.
                     self._execute_signal(strategy, signal)
                 except Exception as e:
                     self.logger.exception(
-                        f"Erro ao processar candle na estratégia {strategy_id}: {e}"
+                        f"Erro ao processar candle na estratégia "
+                        f"{strategy.strategy_id} {strategy.symbol}: {e}"
                     )
 
     def _execute_signal(self, strategy, signal) -> None:

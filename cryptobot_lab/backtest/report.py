@@ -150,6 +150,11 @@ def _segment(records: list[dict], label: str) -> dict:
 
 def build_report(result) -> dict:
     """Monta o relatório completo a partir do resultado do runner."""
+    # Lote 10 — Multi-moedas: o relatório é por moeda (``result.symbol``,
+    # padrão BTCUSDT para resultados antigos). A régua da main só existe
+    # para BTC: nas outras moedas não há "antes" para comparar — o texto
+    # da comparação diz isso em vez de comparar com o BTC.
+    symbol = getattr(result, "symbol", "BTCUSDT") or "BTCUSDT"
     records = result.records
     nets = [to_money(r["net"]) for r in records]
     wins = sum(1 for value in nets if value > 0)
@@ -169,6 +174,16 @@ def build_report(result) -> dict:
     returns = trade_pct_returns(records)
     mc = monte_carlo(returns)
 
+    # Premissas por moeda: o texto padrão fala de BTCUSDT e de 174
+    # operações (o backtest de BTC) — troca pelo símbolo e pela
+    # quantidade real deste backtest.
+    assumptions = [
+        assumption.replace("BTCUSDT", symbol).replace(
+            "174 operações", f"{len(records)} operações"
+        )
+        for assumption in ASSUMPTIONS
+    ]
+
     new = {
         "patrimonio_final_liquido": _money(result.net_equity_final),
         "realizado_liquido": _money(result.net_realized),
@@ -184,36 +199,50 @@ def build_report(result) -> dict:
         "fechamentos_por_close": result.closes_close,
         "inversoes": result.inversions,
     }
-    comparison = {
-        "regua_main_antes": BASELINE_MAIN,
-        "backtest_honesto_depois": new,
-        "diferencas": {
-            key: _money(to_money(new[key]) - to_money(BASELINE_MAIN[key]))
-            for key in (
-                "patrimonio_final_liquido",
-                "realizado_liquido",
-                "posicoes_fechadas",
-                "taxas_totais",
-            )
-        },
-        "por_que_mudou": (
-            "O número PODE mudar, e mudou por causa do modelo mais honesto — "
-            "não porque a estratégia mudou (nenhum parâmetro foi tocado). "
-            "Duas diferenças de modelo: (1) slippage de 0,05% por perna, que "
-            "não existia no script solto e custa "
-            f"{_fmt(result.total_slippage)} USDT no total; (2) o relógio "
-            "simulado da regra diária: no script solto os 30 dias caíam "
-            "todos no mesmo dia do calendário e a trava do dia bloqueava as "
-            "entradas depois da primeira perda acumulada de ~200 USDT, o "
-            "que travou 207 decisões e segurou o número de operações; aqui "
-            "cada dia tem seu próprio limite, como ao vivo — por isso o "
-            "número de operações e o resultado mudam. O backtest continua "
-            "sendo só régua de calibração."
-        ),
-    }
+    if symbol == "BTCUSDT":
+        comparison = {
+            "regua_main_antes": BASELINE_MAIN,
+            "backtest_honesto_depois": new,
+            "diferencas": {
+                key: _money(to_money(new[key]) - to_money(BASELINE_MAIN[key]))
+                for key in (
+                    "patrimonio_final_liquido",
+                    "realizado_liquido",
+                    "posicoes_fechadas",
+                    "taxas_totais",
+                )
+            },
+            "por_que_mudou": (
+                "O número PODE mudar, e mudou por causa do modelo mais honesto — "
+                "não porque a estratégia mudou (nenhum parâmetro foi tocado). "
+                "Duas diferenças de modelo: (1) slippage de 0,05% por perna, que "
+                "não existia no script solto e custa "
+                f"{_fmt(result.total_slippage)} USDT no total; (2) o relógio "
+                "simulado da regra diária: no script solto os 30 dias caíam "
+                "todos no mesmo dia do calendário e a trava do dia bloqueava as "
+                "entradas depois da primeira perda acumulada de ~200 USDT, o "
+                "que travou 207 decisões e segurou o número de operações; aqui "
+                "cada dia tem seu próprio limite, como ao vivo — por isso o "
+                "número de operações e o resultado mudam. O backtest continua "
+                "sendo só régua de calibração."
+            ),
+        }
+    else:
+        comparison = {
+            "regua_main_antes": None,
+            "backtest_honesto_depois": new,
+            "diferencas": {},
+            "por_que_mudou": (
+                "A régua da main só existe para BTCUSDT (líquido 9.615,93 em "
+                "103 operações, no script solto antigo): não há 'antes' para "
+                f"comparar o {symbol} — este é o primeiro backtest honesto "
+                "desta moeda, e ele vira a régua dela daqui para frente. O "
+                "backtest continua sendo só régua de calibração."
+            ),
+        }
 
     return {
-        "titulo": "Backtest honesto — 30 dias (trend_trail, BTCUSDT)",
+        "titulo": f"Backtest honesto — 30 dias (trend_trail, {symbol})",
         "janela": {
             "periodo_operado": [
                 datetime.fromtimestamp(
@@ -226,7 +255,7 @@ def build_report(result) -> dict:
             "candles_5m_total": result.candles_5m,
             "candles_operados": result.candles_operated,
             "capital_inicial": 10000.0,
-            "simbolo": "BTCUSDT",
+            "simbolo": symbol,
             "estrategia": "trend_trail",
             "alavancagem": "1x",
         },
@@ -278,7 +307,7 @@ def build_report(result) -> dict:
         "patrimonio_liquido_no_corte": _money(result.equity_at_cut),
         "monte_carlo": mc,
         "comparacao_com_regua": comparison,
-        "premissas": ASSUMPTIONS,
+        "premissas": assumptions,
         "o_que_este_backtest_nao_prova": (
             "Não prova que o robô vai ganhar dinheiro ao vivo: o passado não "
             "se repete, o stop ao vivo pode executar pior, o funding não foi "
@@ -365,19 +394,29 @@ def render_text(report: dict) -> str:
             f"{mc['probabilidade_de_prejuizo'] * 100:.1f}%"
         )
     comp = report["comparacao_com_regua"]
-    lines.append(
-        f"Régua da main (antes): líquido {_fmt(comp['regua_main_antes']['patrimonio_final_liquido'])} "
-        f"em {comp['regua_main_antes']['posicoes_fechadas']} operações, taxas "
-        f"{_fmt(comp['regua_main_antes']['taxas_totais'])} | "
-        f"Honesto (depois): líquido {_fmt(comp['backtest_honesto_depois']['patrimonio_final_liquido'])} "
-        f"em {comp['backtest_honesto_depois']['posicoes_fechadas']} operações, taxas "
-        f"{_fmt(comp['backtest_honesto_depois']['taxas_totais'])} + slippage "
-        f"{_fmt(comp['backtest_honesto_depois']['slippage_total'])}"
-    )
+    if comp.get("regua_main_antes"):
+        lines.append(
+            f"Régua da main (antes): líquido {_fmt(comp['regua_main_antes']['patrimonio_final_liquido'])} "
+            f"em {comp['regua_main_antes']['posicoes_fechadas']} operações, taxas "
+            f"{_fmt(comp['regua_main_antes']['taxas_totais'])} | "
+            f"Honesto (depois): líquido {_fmt(comp['backtest_honesto_depois']['patrimonio_final_liquido'])} "
+            f"em {comp['backtest_honesto_depois']['posicoes_fechadas']} operações, taxas "
+            f"{_fmt(comp['backtest_honesto_depois']['taxas_totais'])} + slippage "
+            f"{_fmt(comp['backtest_honesto_depois']['slippage_total'])}"
+        )
+    else:
+        lines.append(
+            f"Honesto: líquido {_fmt(comp['backtest_honesto_depois']['patrimonio_final_liquido'])} "
+            f"em {comp['backtest_honesto_depois']['posicoes_fechadas']} operações, taxas "
+            f"{_fmt(comp['backtest_honesto_depois']['taxas_totais'])} + slippage "
+            f"{_fmt(comp['backtest_honesto_depois']['slippage_total'])} "
+            "(sem régua anterior para esta moeda — a régua da main só existe para BTCUSDT)"
+        )
     if resumo["posicao_aberta_no_fim"]:
         pos = resumo["posicao_aberta_no_fim"]
+        base_asset = str(janela.get("simbolo", "BTCUSDT")).replace("USDT", "")
         lines.append(
-            f"Posição ABERTA no fim: {pos['side']} {pos['qty']} BTC entrada "
+            f"Posição ABERTA no fim: {pos['side']} {pos['qty']} {base_asset} entrada "
             f"{pos['entrada']:.2f} atual {pos['atual']:.2f} stop {pos['stop']:.2f} "
             "(não forçada a fechar; taxa de saída ainda não cobrada)"
         )

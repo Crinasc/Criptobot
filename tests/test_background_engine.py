@@ -59,7 +59,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.engine.stop()
 
     def test_disabled_strategy_is_not_loaded(self):
-        self.assertNotIn("trend_trail", self.engine.strategies)
+        self.assertNotIn("trend_trail@BTCUSDT", self.engine.strategies)
 
     def test_estrategia_antiga_ativa_cai_para_trend_trail(self):
         # Banco antigo com uma estratégia removida ATIVA: ao carregar o
@@ -88,7 +88,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
 
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
         self.engine.reload_strategies()
-        self.assertIn("trend_trail", self.engine.strategies)
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
         self.assertNotIn("estrategia_antiga", self.engine.strategies)
 
     def test_enabling_strategy_starts_operating_immediately(self):
@@ -96,8 +96,8 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
 
-        self.assertIn("trend_trail", self.engine.strategies)
-        strategy = self.engine.strategies["trend_trail"]
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
+        strategy = self.engine.strategies["trend_trail@BTCUSDT"]
         self.assertTrue(strategy.entries_enabled)
         # Warm-up histórico deixou os indicadores prontos para operar já.
         self.assertTrue(strategy.indicators.is_ready())
@@ -107,19 +107,19 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
 
-        self.assertIn("trend_trail", self.engine.strategies)
-        self.assertFalse(self.engine.strategies["trend_trail"].entries_enabled)
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["trend_trail@BTCUSDT"].entries_enabled)
 
         # Ao ligar o robô, o próximo ciclo libera as entradas.
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
         self.engine.reload_strategies()
-        self.assertTrue(self.engine.strategies["trend_trail"].entries_enabled)
+        self.assertTrue(self.engine.strategies["trend_trail@BTCUSDT"].entries_enabled)
 
     def test_settings_read_failure_blocks_new_entries(self):
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        strategy = self.engine.strategies["trend_trail"]
+        strategy = self.engine.strategies["trend_trail@BTCUSDT"]
         self.assertTrue(strategy.entries_enabled)
 
         with patch.object(self.db, "load_settings", side_effect=RuntimeError("db busy")):
@@ -183,22 +183,22 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        self.assertTrue(self.engine.strategies["trend_trail"].entries_enabled)
+        self.assertTrue(self.engine.strategies["trend_trail@BTCUSDT"].entries_enabled)
 
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=False))
         self.engine.reload_strategies()
-        self.assertIn("trend_trail", self.engine.strategies)
-        self.assertFalse(self.engine.strategies["trend_trail"].entries_enabled)
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["trend_trail@BTCUSDT"].entries_enabled)
 
     def test_disabling_without_position_removes_strategy(self):
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        self.assertIn("trend_trail", self.engine.strategies)
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
 
         self.db.toggle_strategy("trend_trail", False)
         self.engine.reload_strategies()
 
-        self.assertNotIn("trend_trail", self.engine.strategies)
+        self.assertNotIn("trend_trail@BTCUSDT", self.engine.strategies)
 
     def test_disabling_with_open_position_keeps_managing_it(self):
         self.db.toggle_strategy("trend_trail", True)
@@ -207,18 +207,18 @@ class BackgroundEngineSyncTests(unittest.TestCase):
         self.engine.engine.execute_buy(
             "trend_trail", "BTCUSDT", 50000.0, 0.01, stop_price=49000.0
         )
-        self.engine.strategies["trend_trail"].load_state()
+        self.engine.strategies["trend_trail@BTCUSDT"].load_state()
 
         self.db.toggle_strategy("trend_trail", False)
         self.engine.reload_strategies()
 
         # Continua no motor, mas sem novas entradas.
-        self.assertIn("trend_trail", self.engine.strategies)
-        self.assertFalse(self.engine.strategies["trend_trail"].entries_enabled)
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
+        self.assertFalse(self.engine.strategies["trend_trail@BTCUSDT"].entries_enabled)
         self.assertIsNotNone(self.db.get_open_position("trend_trail"))
 
         # Um candle que atinge o stop deve fechar a posição mesmo desativada.
-        last_ts = self.engine._strategy_last_ts["trend_trail"]
+        last_ts = self.engine._strategy_last_ts["trend_trail@BTCUSDT"]
         self.engine._process_candle(
             Candle(
                 timestamp=last_ts + 300_000,
@@ -234,7 +234,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
 
         # Sem posição, a próxima reconciliação remove a estratégia do motor.
         self.engine.reload_strategies()
-        self.assertNotIn("trend_trail", self.engine.strategies)
+        self.assertNotIn("trend_trail@BTCUSDT", self.engine.strategies)
 
     def test_stop_is_enforced_without_loaded_strategy(self):
         # Posição órfã: a estratégia não existe mais no código, mas o stop
@@ -252,7 +252,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
     def test_disabled_strategy_does_not_open_new_entries(self):
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        strategy = self.engine.strategies["trend_trail"]
+        strategy = self.engine.strategies["trend_trail@BTCUSDT"]
         strategy.entries_enabled = False
 
         for i in range(120):

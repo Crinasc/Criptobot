@@ -271,10 +271,20 @@ class KlineSchedulingTests(unittest.TestCase):
         )
 
     def test_30_minutes_of_cycles_fetch_only_near_closes(self):
-        self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
+        # Agendamento por stream: roda com uma só moeda para o limite
+        # continuar medindo o agendamento (e não a quantidade de moedas
+        # — com 5 moedas seriam ~5x mais buscas, uma por fechamento de
+        # cada moeda, o que é o comportamento esperado do Lote 10).
+        self.db.save_settings(
+            replace(
+                self.db.load_settings(),
+                bot_enabled=True,
+                symbols=("BTCUSDT",),
+            )
+        )
         self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        self.assertIn("trend_trail", self.engine.strategies)
+        self.assertIn("trend_trail@BTCUSDT", self.engine.strategies)
         calls_before = self.market.klines_calls
 
         base = (int(time.time() * 1000) // 300_000) * 300_000 + 5_000

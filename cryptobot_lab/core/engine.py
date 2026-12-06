@@ -420,11 +420,12 @@ class ExecutionEngine:
             return {**summary, "skipped": True, "reason": "cliente Futures não configurado"}
 
         open_positions = self.db.get_open_positions()
-        # Símbolos locais + BTCUSDT: sem posição local não há símbolo para
-        # varrer, e sem um endpoint de "todas as posições" a reconciliação
-        # só consegue descobrir posição externa no símbolo do escopo do
-        # MVP (BTC). Símbolos fora disso continuam sem importação.
-        symbols = sorted({p.symbol for p in open_positions} | {"BTCUSDT"})
+        # Símbolos locais + os configurados: sem posição local não há
+        # símbolo para varrer, e sem um endpoint de "todas as posições"
+        # a reconciliação só consegue descobrir posição externa nos
+        # símbolos da lista configurada (Lote 10 — Multi-moedas).
+        # Símbolos fora disso continuam sem importação.
+        symbols = sorted({p.symbol for p in open_positions} | set(settings.symbols or ["BTCUSDT"]))
         for symbol in symbols:
             summary["checked_symbols"].append(symbol)
             try:
@@ -1524,7 +1525,9 @@ class ExecutionEngine:
         if price <= 0:
             return ExecutionResult(False, "Preço de referência deve ser positivo.")
 
-        position = self.db.get_open_position(strategy_id)
+        # Lote 10 — Multi-moedas: a posição é por (estratégia, moeda) —
+        # um long aberto em BTC não impede um long em ETH.
+        position = self.db.get_open_position(strategy_id, symbol)
         if position and position.side == "long":
             return ExecutionResult(False, "Já existe posição long aberta para esta estratégia.")
         if position is None and stop_price <= 0:
@@ -1708,7 +1711,8 @@ class ExecutionEngine:
         envio ao executor. Não envia ordem diretamente.
         """
         settings = self.db.load_settings()
-        position = self.db.get_open_position(strategy_id)
+        # Lote 10 — Multi-moedas: a posição é por (estratégia, moeda).
+        position = self.db.get_open_position(strategy_id, symbol)
         if position and position.side == "long":
             return self.executor.close_position(
                 settings,
@@ -1782,7 +1786,8 @@ class ExecutionEngine:
             # fechamento. Só a NOVA entrada da inversão, abaixo, passa
             # pelo porteiro normalmente e pode ser travada.
             self.risk_gate.authorize_close()
-            position = self.db.get_open_position(strategy_id)
+            # Lote 10 — Multi-moedas: fecha a posição DESTA moeda.
+            position = self.db.get_open_position(strategy_id, symbol)
             if position is None:
                 return ExecutionResult(False, "Sem posição aberta para fechar.")
             if position.side == "long":
@@ -2081,15 +2086,19 @@ class ExecutionEngine:
             cost_breakdown=cost_breakdown,
         )
 
-    def update_position_price(self, strategy_id: str, current_price: float) -> Position | None:
+    def update_position_price(self, strategy_id: str, current_price: float, symbol: str | None = None) -> Position | None:
         """Atualiza preço atual da posição e P&L não realizado.
+
+        ``symbol`` (Lote 10 — Multi-moedas) limita a busca à posição
+        desta moeda; sem ele, vale a posição aberta da estratégia
+        (comportamento antigo, de quando só havia BTC).
 
         Só escreve no banco quando o preço mudou: com o preço igual ao
         já gravado, a posição e o P&L não realizado guardados já são
         exatamente os que seriam escritos — pular a escrita não perde
         nada, nem numa queda (o valor no banco já é o valor novo).
         """
-        position = self.db.get_open_position(strategy_id)
+        position = self.db.get_open_position(strategy_id, symbol)
         if not position:
             return None
         if float(position.current_price) == float(current_price):
@@ -2113,9 +2122,14 @@ class ExecutionEngine:
 
         return updated
 
-    def update_trailing_stop(self, strategy_id: str, new_stop: float) -> Position | None:
-        """Atualiza trailing stop (só avança a favor da posição)."""
-        position = self.db.get_open_position(strategy_id)
+    def update_trailing_stop(self, strategy_id: str, new_stop: float, symbol: str | None = None) -> Position | None:
+        """Atualiza trailing stop (só avança a favor da posição).
+
+        ``symbol`` (Lote 10 — Multi-moedas) limita a busca à posição
+        desta moeda; sem ele, vale a posição aberta da estratégia
+        (comportamento antigo, de quando só havia BTC).
+        """
+        position = self.db.get_open_position(strategy_id, symbol)
         if not position:
             return None
 

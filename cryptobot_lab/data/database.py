@@ -15,6 +15,41 @@ from cryptobot_lab.money import ZERO, money_str, to_money
 logger = logging.getLogger(__name__)
 
 
+# Moedas operadas por padrão (Lote 10 — Multi-moedas): a lista vive nas
+# settings (coluna ``symbols``, em JSON) e pode ser mudada na tela de
+# Configurações sem mexer em código. Banco antigo (só BTC) migra sozinho
+# para esta lista na abertura do app (ver ``Database.initialize``).
+DEFAULT_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT")
+
+
+def normalize_symbols(value) -> list[str]:
+    """Normaliza a lista de moedas: aceita JSON, lista ou texto com vírgulas.
+
+    Devolve os símbolos em maiúsculas, sem repetição, na ordem informada.
+    Valor vazio, ausente ou inválido volta a lista padrão do Lote 10.
+    """
+    raw: list = []
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = []
+            if isinstance(parsed, list):
+                raw = parsed
+        elif text:
+            raw = [item for item in text.split(",")]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    cleaned: list[str] = []
+    for item in raw:
+        symbol = str(item or "").strip().upper()
+        if symbol and symbol.isalnum() and symbol not in cleaned:
+            cleaned.append(symbol)
+    return cleaned or list(DEFAULT_SYMBOLS)
+
+
 @dataclass(frozen=True)
 class Settings:
     binance_api_key: str = ""
@@ -44,6 +79,11 @@ class Settings:
     # app; como é o candle do stop (e não uma contagem), uma pausa antiga
     # já nasce vencida sozinha.
     last_stop_exit_ms: int = 0
+    # Moedas operadas (Lote 10 — Multi-moedas): lista guardada no banco
+    # (coluna ``symbols``, em JSON), mostrada na tela de Configurações
+    # e mudada lá sem mexer em código. Uma posição aberta por moeda,
+    # sem limite de quantas juntas.
+    symbols: tuple[str, ...] = DEFAULT_SYMBOLS
 
     @property
     def effective_futures_api_key(self) -> str:
@@ -120,6 +160,22 @@ class Settings:
                 or not 0 <= float(value) <= 100
             ):
                 raise ValueError(f"{field_name} deve ser um número entre 0 e 100.")
+        # Lote 10 — Multi-moedas: a lista nunca pode ficar vazia (o robô
+        # não teria o que operar). Lista explícita vazia é erro — não
+        # volta ao padrão em silêncio; o padrão só vale para valor
+        # ausente ou guardado de forma inválida (ver normalize_symbols).
+        if isinstance(self.symbols, (list, tuple)):
+            cleaned = []
+            for item in self.symbols:
+                symbol = str(item or "").strip().upper()
+                if symbol and symbol.isalnum() and symbol not in cleaned:
+                    cleaned.append(symbol)
+            if not cleaned:
+                raise ValueError(
+                    "Informe ao menos uma moeda para operar (ex.: BTCUSDT)."
+                )
+        elif not isinstance(self.symbols, str):
+            raise ValueError("Lista de moedas inválida.")
 
 
 @dataclass(frozen=True)
@@ -299,7 +355,8 @@ class Database:
                     futures_last_checked_at TEXT NOT NULL DEFAULT '',
                     daily_loss_pct REAL NOT NULL DEFAULT 2.0,
                     daily_loss_profit_share_pct REAL NOT NULL DEFAULT 50.0,
-                    last_stop_exit_ms INTEGER NOT NULL DEFAULT 0
+                    last_stop_exit_ms INTEGER NOT NULL DEFAULT 0,
+                    symbols TEXT NOT NULL DEFAULT '["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT"]'
                 )
             """)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(settings)").fetchall()}
@@ -324,6 +381,7 @@ class Database:
                 "daily_loss_pct": "REAL NOT NULL DEFAULT 2.0",
                 "daily_loss_profit_share_pct": "REAL NOT NULL DEFAULT 50.0",
                 "last_stop_exit_ms": "INTEGER NOT NULL DEFAULT 0",
+                "symbols": "TEXT NOT NULL DEFAULT '[\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"XRPUSDT\", \"BNBUSDT\"]'",
             }
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
@@ -433,21 +491,28 @@ class Database:
             )
 
             # Índice único parcial: no máximo UMA posição aberta por
-            # estratégia (C10). Banco antigo com duplicata NÃO quebra a
-            # inicialização: registra o problema (log + evento) e só
-            # cria o índice quando estiver limpo.
+            # (estratégia, moeda) (Lote 10 — Multi-moedas). Antes era só
+            # por estratégia (C10): banco antigo com o índice velho é
+            # migrado — o velho é derrubado e o novo é criado no lugar.
+            # Banco antigo com duplicata NÃO quebra a inicialização:
+            # registra o problema (log + evento) e só cria o índice
+            # quando estiver limpo.
+            connection.execute(
+                "DROP INDEX IF EXISTS idx_positions_open_per_strategy"
+            )
             duplicates = connection.execute(
-                "SELECT strategy_id, COUNT(*) AS total FROM positions "
-                "WHERE status = 'open' GROUP BY strategy_id HAVING total > 1"
+                "SELECT strategy_id, symbol, COUNT(*) AS total FROM positions "
+                "WHERE status = 'open' GROUP BY strategy_id, symbol HAVING total > 1"
             ).fetchall()
             if duplicates:
                 detail = ", ".join(
-                    f"{row['strategy_id']} ({row['total']})" for row in duplicates
+                    f"{row['strategy_id']}/{row['symbol']} ({row['total']})"
+                    for row in duplicates
                 )
                 message = (
                     "Banco com mais de uma posição aberta para a mesma "
-                    f"estratégia ({detail}); o índice único de posição "
-                    "aberta NÃO foi criado. Feche as duplicatas "
+                    f"estratégia e moeda ({detail}); o índice único de "
+                    "posição aberta NÃO foi criado. Feche as duplicatas "
                     "manualmente para ativar a proteção."
                 )
                 logger.warning(message)
@@ -456,18 +521,45 @@ class Database:
                 try:
                     connection.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS "
-                        "idx_positions_open_per_strategy "
-                        "ON positions(strategy_id) WHERE status = 'open'"
+                        "idx_positions_open_per_strategy_symbol "
+                        "ON positions(strategy_id, symbol) WHERE status = 'open'"
                     )
                 except sqlite3.IntegrityError:
                     message = (
                         "Não foi possível criar o índice único de posição "
-                        "aberta por estratégia (duplicata no banco); a "
-                        "proteção ficará inativa até as duplicatas serem "
-                        "resolvidas."
+                        "aberta por estratégia e moeda (duplicata no "
+                        "banco); a proteção ficará inativa até as "
+                        "duplicatas serem resolvidas."
                     )
                     logger.warning(message)
                     self._event(connection, "Sistema", message)
+
+            # Pausa pós-stop POR MOEDA (Lote 10 — Multi-moedas): um stop
+            # em BTC não pode travar entradas em ETH. A hora do último
+            # stop de cada moeda fica aqui; a coluna global
+            # ``settings.last_stop_exit_ms`` continua existindo como
+            # legado (bancos antigos e compatibilidade). Migração: o
+            # valor global antigo — que só podia ser de BTC — vira a
+            # pausa do BTCUSDT, e a coluna global é zerada para não
+            # vazar para as outras moedas pelo fallback.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS symbol_stop_exits (
+                    symbol TEXT PRIMARY KEY,
+                    last_stop_exit_ms INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            legacy_stop = connection.execute(
+                "SELECT last_stop_exit_ms FROM settings WHERE id = 1"
+            ).fetchone()
+            if legacy_stop and legacy_stop["last_stop_exit_ms"]:
+                connection.execute(
+                    "INSERT OR IGNORE INTO symbol_stop_exits "
+                    "(symbol, last_stop_exit_ms) VALUES ('BTCUSDT', ?)",
+                    (int(legacy_stop["last_stop_exit_ms"]),),
+                )
+                connection.execute(
+                    "UPDATE settings SET last_stop_exit_ms = 0 WHERE id = 1"
+                )
 
             # Histórico de trades. Dinheiro em TEXT (preço, taxas);
             # quantidade continua REAL (não é dinheiro).
@@ -679,6 +771,7 @@ class Database:
             daily_loss_pct=float(row["daily_loss_pct"]) if "daily_loss_pct" in keys else 2.0,
             daily_loss_profit_share_pct=float(row["daily_loss_profit_share_pct"]) if "daily_loss_profit_share_pct" in keys else 50.0,
             last_stop_exit_ms=int(row["last_stop_exit_ms"]) if "last_stop_exit_ms" in keys else 0,
+            symbols=tuple(normalize_symbols(row["symbols"])) if "symbols" in keys else DEFAULT_SYMBOLS,
         )
         settings.validate()
         return settings
@@ -689,6 +782,7 @@ class Database:
         clean_secret = settings.binance_api_secret.strip()
         clean_futures_key = settings.futures_api_key.strip()
         clean_futures_secret = settings.futures_api_secret.strip()
+        new_symbols = normalize_symbols(settings.symbols)
         with self.connection() as connection:
             current = connection.execute(
                 """SELECT binance_environment, execution_mode, execution_product,
@@ -699,6 +793,11 @@ class Database:
             if current is None:
                 raise RuntimeError("As configurações locais não foram inicializadas.")
 
+            # Lote 10 — Multi-moedas: tirar uma moeda da lista com
+            # posição aberta é LIBERADO — a posição continua sendo
+            # gerenciada pelo motor (stop/trailing) até fechar, só sem
+            # novas entradas naquela moeda. Bloquear a remoção deixaria
+            # o usuário preso à moeda até a posição fechar sozinha.
             requested_context = (
                 settings.binance_environment,
                 settings.execution_mode,
@@ -708,7 +807,10 @@ class Database:
                 clean_futures_key,
                 clean_futures_secret,
             )
-            current_context = tuple(current)
+            # ``symbols`` fica fora desta comparação: a lista de moedas
+            # tem trava própria acima (só o que importa é não tirar
+            # moeda com posição aberta) e pode mudar com o robô ligado.
+            current_context = tuple(current)[:7]
             if requested_context != current_context:
                 open_position = connection.execute(
                     "SELECT 1 FROM positions WHERE status = 'open' LIMIT 1"
@@ -739,7 +841,8 @@ class Database:
                         futures_can_trade = ?,
                         futures_last_checked_at = ?,
                         daily_loss_pct = ?,
-                        daily_loss_profit_share_pct = ?
+                        daily_loss_profit_share_pct = ?,
+                        symbols = ?
                     WHERE id = 1""",
                 (
                     clean_key,
@@ -758,6 +861,7 @@ class Database:
                     settings.futures_last_checked_at.strip(),
                     float(settings.daily_loss_pct),
                     float(settings.daily_loss_profit_share_pct),
+                    json.dumps(new_symbols, ensure_ascii=False),
                 ),
             )
             if settings.binance_environment == "demo":
@@ -772,20 +876,59 @@ class Database:
                 f"Chaves da {product_name} atualizadas ({status_text}).",
             )
 
-    def record_last_stop_exit(self, timestamp_ms: int) -> None:
+    def record_last_stop_exit(self, timestamp_ms: int, symbol: str = "") -> None:
         """Grava o candle do último stop (pausa pós-stop sobrevive a restart).
 
-        Atualiza SÓ esta coluna, de propósito: o ``save_settings`` inteiro
-        reescreve todas as configurações e tem uma trava que impede
-        trocar ambiente/chaves com posição aberta ou robô ligado — um
-        stop não pode esbarrar nisso nem sobrescrever uma mudança feita
-        na tela no mesmo instante. (Lote 9 — Decisão 2.)
+        Lote 10 — Multi-moedas: a pausa é POR MOEDA. Com ``symbol``,
+        grava SÓ a hora do stop na tabela ``symbol_stop_exits`` daquela
+        moeda — a coluna global NÃO é tocada, para um stop em BTC não
+        vazar para ETH pelo fallback. Sem símbolo (código antigo), só a
+        coluna global é atualizada (legado).
+
+        Atualiza SÓ estas colunas, de propósito: o ``save_settings``
+        inteiro reescreve todas as configurações e tem uma trava que
+        impede trocar ambiente/chaves com posição aberta ou robô
+        ligado — um stop não pode esbarrar nisso nem sobrescrever uma
+        mudança feita na tela no mesmo instante. (Lote 9 — Decisão 2.)
         """
+        symbol = (symbol or "").strip().upper()
         with self.connection() as connection:
-            connection.execute(
-                "UPDATE settings SET last_stop_exit_ms = ? WHERE id = 1",
-                (int(timestamp_ms),),
-            )
+            if symbol:
+                connection.execute(
+                    "INSERT INTO symbol_stop_exits (symbol, last_stop_exit_ms) "
+                    "VALUES (?, ?) "
+                    "ON CONFLICT(symbol) DO UPDATE SET "
+                    "last_stop_exit_ms = excluded.last_stop_exit_ms",
+                    (symbol, int(timestamp_ms)),
+                )
+            else:
+                connection.execute(
+                    "UPDATE settings SET last_stop_exit_ms = ? WHERE id = 1",
+                    (int(timestamp_ms),),
+                )
+
+    def get_last_stop_exit_ms(self, symbol: str = "") -> int:
+        """Hora (ms) do último stop da moeda — base da pausa pós-stop.
+
+        Sem registro por moeda, volta a coluna global legada (stop de
+        antes da migração do Lote 10). Sem nada registrado, devolve 0.
+        """
+        symbol = (symbol or "").strip().upper()
+        with self.connection() as connection:
+            if symbol:
+                row = connection.execute(
+                    "SELECT last_stop_exit_ms FROM symbol_stop_exits "
+                    "WHERE symbol = ?",
+                    (symbol,),
+                ).fetchone()
+                if row is not None:
+                    return int(row["last_stop_exit_ms"] or 0)
+            row = connection.execute(
+                "SELECT last_stop_exit_ms FROM settings WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return 0
+        return int(row["last_stop_exit_ms"] or 0)
 
     def set_execution_mode(self, mode: str) -> None:
         """Define execução local simulada ou ordens no ambiente de teste ativo."""
@@ -929,11 +1072,12 @@ class Database:
                     ),
                 )
             except sqlite3.IntegrityError as exc:
-                # Índice único parcial (C10): já existe posição aberta
-                # para esta estratégia. Erro claro, sem criar duplicata.
+                # Índice único parcial (Lote 10): já existe posição aberta
+                # para esta estratégia NESTA moeda. Erro claro, sem criar
+                # duplicata. Outra moeda da mesma estratégia não é afetada.
                 raise ValueError(
                     "Já existe uma posição aberta para a estratégia "
-                    f"'{position.strategy_id}' ({position.symbol}); a "
+                    f"'{position.strategy_id}' em {position.symbol}; a "
                     "segunda posição não foi criada. Feche a posição "
                     "aberta antes de abrir outra."
                 ) from exc
@@ -1005,12 +1149,26 @@ class Database:
             ),
         )
 
-    def get_open_position(self, strategy_id: str) -> Position | None:
+    def get_open_position(self, strategy_id: str, symbol: str | None = None) -> Position | None:
+        """Posição aberta da estratégia — e, com ``symbol``, só desta moeda.
+
+        Sem símbolo mantém o comportamento antigo (a posição aberta da
+        estratégia, qualquer moeda). Com o multi-moedas (Lote 10), o
+        motor e a estratégia sempre passam o símbolo: uma posição aberta
+        em BTC não pode ser confundida com uma em ETH.
+        """
         with self.connection() as connection:
-            row = connection.execute(
-                "SELECT * FROM positions WHERE strategy_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
-                (strategy_id,)
-            ).fetchone()
+            if symbol:
+                row = connection.execute(
+                    "SELECT * FROM positions WHERE strategy_id = ? AND symbol = ? "
+                    "AND status = 'open' ORDER BY id DESC LIMIT 1",
+                    (strategy_id, symbol),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM positions WHERE strategy_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                    (strategy_id,)
+                ).fetchone()
         if row is None:
             return None
         return self._position_from_row(row)

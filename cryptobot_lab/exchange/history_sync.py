@@ -67,9 +67,15 @@ def validated_accounts(settings) -> list[str]:
 
 
 def _candidate_symbols(database: Database) -> list[str]:
-    # Prioriza os pares das estratégias; depois completa com os pares
+    # Prioriza os pares configurados no robô (Lote 10 — Multi-moedas);
+    # depois os pares das estratégias; depois completa com os pares
     # mais negociados.
-    symbols = [strategy.symbol.upper() for strategy in database.load_strategies()]
+    symbols: list[str] = []
+    try:
+        symbols.extend(database.load_settings().symbols)
+    except Exception:
+        pass
+    symbols.extend(strategy.symbol.upper() for strategy in database.load_strategies())
     symbols.extend(COMMON_SYMBOLS)
 
     unique: list[str] = []
