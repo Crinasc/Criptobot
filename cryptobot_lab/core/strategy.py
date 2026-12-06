@@ -112,6 +112,10 @@ class StrategyBase(ABC):
         # Quantas entradas a pausa já bloqueou (só contagem, para o log e
         # o backtest: quantas operações a pausa evitou).
         self._pause_blocks = 0
+        # Quantas entradas o filtro de volume já bloqueou (Lote 11): só
+        # contagem, para o log e o backtest — quantos rompimentos sem
+        # volume o filtro barrou.
+        self._volume_blocks = 0
         # Quantas entradas o teto de 20% já cortou (Lote 9 — Decisão 5):
         # só contagem, para o log e o backtest — quantas vezes o tamanho
         # calculado pelo risco passou do teto e entrou com 20%.
@@ -482,6 +486,11 @@ class TrendTrailStrategy(StrategyBase):
     posição, nenhuma nova entrada acontece no candle do stop nem no
     seguinte (só no terceiro); a inversão do CLOSE não é travada pela
     pausa, porque não é uma reentrada após stop.
+    Filtro de volume (Lote 11): a entrada por rompimento só vale se o
+    volume do candle for maior que 1,5x a média dos 20 candles
+    anteriores de 5 min (rompimento com volume = mais gente entrando
+    junto = movimento mais confiável). A reversão pós-stop e o CLOSE
+    (com sua inversão) não passam pelo filtro — ver ``_volume_confirmed``.
     """
 
     def __init__(
@@ -674,6 +683,85 @@ class TrendTrailStrategy(StrategyBase):
         signal_type = SignalType.BUY if side == "long" else SignalType.SELL
         return Signal(signal_type, candle.close, qty, stop, reason)
 
+    def _breakout_side(self, candle: Candle, vals: dict) -> str:
+        """Devolve "long", "short" ou "" conforme o rompimento Donchian.
+
+        É a metade "rompimento" da entrada: a direção do 15m manda, a
+        tendência do 5m confirma e o fechamento rompe o teto/piso
+        Donchian anterior. Fica separada da reversão pós-stop para o
+        filtro de volume (Lote 11) poder valer só aqui: a reversão já
+        tem confirmação dupla e janela curta, e o CLOSE (com sua
+        inversão) é outro caminho — nenhum dos dois é rompimento.
+        """
+        long_trend, short_trend = self._trend()
+        upper = vals.get("donchian_prev_upper")
+        lower = vals.get("donchian_prev_lower")
+        breakout_long = upper is not None and candle.close > upper
+        breakout_short = lower is not None and candle.close < lower
+        if self._htf_trend == "long" and long_trend and breakout_long:
+            return "long"
+        if self._htf_trend == "short" and short_trend and breakout_short:
+            return "short"
+        return ""
+
+    def _previous_volume_average(self, window: int) -> Optional[float]:
+        """Média do volume dos ``window`` candles anteriores de 5 min.
+
+        O candle atual (que acabou de entrar em ``indicators.candles``
+        no ``update``) NÃO entra na média: o rompimento é comparado com
+        o passado recente, não com ele mesmo. Devolve None quando ainda
+        não há candles anteriores suficientes — só acontece antes do
+        aquecimento, quando nenhuma entrada é avaliada.
+        """
+        if window <= 0:
+            return None
+        previous = [
+            c.volume for c in list(self.indicators.candles)[-window - 1 : -1]
+        ]
+        if len(previous) < window:
+            return None
+        return sum(previous) / len(previous)
+
+    def _volume_confirmed(self, candle: Candle) -> bool:
+        """True quando o volume do candle confirma o rompimento (Lote 11).
+
+        A entrada por rompimento só vale se o volume do candle for maior
+        que ``volume_multiplier`` (padrão 1,5x) vezes o volume médio dos
+        ``volume_window`` (padrão 20) candles anteriores de 5 min. A
+        ideia, em linguagem simples: rompimento com volume alto é mais
+        gente entrando junto na mesma direção — o movimento tem mais
+        chance de continuar; rompimento com volume baixo pode ser só
+        barulho, e o robô fica de fora.
+
+        Decidido neste lote (e testado):
+        - Vale SÓ para a entrada por rompimento. A reversão pós-stop
+          NÃO passa pelo filtro: ela já exige a virada dos dois
+          timeframes mais o candle de confirmação, a janela é de só 3
+          candles, e é o coração do "virar a mão" — o filtro ali
+          misturaria duas mudanças num só backtest.
+        - O CLOSE também NÃO passa: fechar nunca precisa de permissão,
+          e a inversão que acompanha o CLOSE é uma entrada de reversão
+          (não de rompimento) — ela nasce no ramo de posição aberta e
+          nem chega aqui.
+        - Trailing, stop, regra diária e pausa não são tocados: o filtro
+          só decide se a entrada por rompimento acontece ou não.
+        - Sem base de comparação (poucos candles anteriores) ou com
+          média zero, o filtro trava: sem régua, não há como confirmar.
+          Na prática isso não acontece — a entrada já exige os
+          indicadores prontos (55 candles de EMA lenta), então a janela
+          de 20 sempre está cheia quando o filtro é consultado.
+        - Multiplicador ou janela zerados desligam o filtro (é o jeito
+          de desligar sem apagar a configuração).
+        """
+        multiplier = self._num("volume_multiplier", 1.5)
+        window = self._int("volume_window", 20)
+        if multiplier <= 0 or window <= 0:
+            return True
+        average = self._previous_volume_average(window)
+        if average is None or average <= 0:
+            return False
+        return candle.volume > multiplier * average
+
     def _entry_side(self, candle: Candle, vals: dict) -> str:
         """Devolve "long", "short" ou "" conforme o sinal de entrada.
 
@@ -681,19 +769,24 @@ class TrendTrailStrategy(StrategyBase):
         na direção; 5m confirma com rompimento Donchian ou reversão
         pós-stop), só reunida num lugar para a pausa pós-stop poder
         contar quantas entradas ela bloqueou sem duplicar a condição.
+        O filtro de volume (Lote 11) NÃO vive aqui: ele é aplicado
+        depois, em ``on_candle_closed``, só sobre o rompimento — assim
+        a contagem da pausa e a reversão pós-stop continuam iguais.
         """
+        side = self._breakout_side(candle, vals)
+        if side:
+            return side
         long_trend, short_trend = self._trend()
-        upper = vals.get("donchian_prev_upper")
-        lower = vals.get("donchian_prev_lower")
-        breakout_long = upper is not None and candle.close > upper
-        breakout_short = lower is not None and candle.close < lower
-        htf = self._htf_trend
-        if htf == "long" and long_trend and (
-            breakout_long or self._reversal_confirmed(candle, "long")
+        if (
+            self._htf_trend == "long"
+            and long_trend
+            and self._reversal_confirmed(candle, "long")
         ):
             return "long"
-        if htf == "short" and short_trend and (
-            breakout_short or self._reversal_confirmed(candle, "short")
+        if (
+            self._htf_trend == "short"
+            and short_trend
+            and self._reversal_confirmed(candle, "short")
         ):
             return "short"
         return ""
@@ -791,6 +884,39 @@ class TrendTrailStrategy(StrategyBase):
         side = self._entry_side(candle, vals)
         if not side:
             return Signal(SignalType.NONE, candle.close)
+        # Lote 11 — filtro de volume: a entrada por rompimento só vale
+        # com volume acima de 1,5x a média dos 20 candles anteriores.
+        # A reversão pós-stop não passa por aqui (``_breakout_side``
+        # devolve "" para ela), e o CLOSE nem chega aqui — ele nasce no
+        # ramo de posição aberta, acima. O filtro só barra a entrada;
+        # nada mais muda.
+        if self._breakout_side(candle, vals) == side and not self._volume_confirmed(
+            candle
+        ):
+            self._volume_blocks += 1
+            average = self._previous_volume_average(
+                self._int("volume_window", 20)
+            )
+            logger.info(
+                "Filtro de volume: rompimento %s bloqueado no candle %s "
+                "(volume %.2f, média dos anteriores %.2f, mínimo %.2f) "
+                "(bloqueio nº %d).",
+                side,
+                candle.timestamp,
+                candle.volume,
+                average if average is not None else 0.0,
+                self._num("volume_multiplier", 1.5)
+                * (average if average is not None else 0.0),
+                self._volume_blocks,
+            )
+            return Signal(
+                SignalType.NONE,
+                candle.close,
+                reason=(
+                    "rompimento sem volume: o volume do candle não passou "
+                    "de 1,5x a média dos 20 anteriores"
+                ),
+            )
         return self._enter(
             candle,
             side,

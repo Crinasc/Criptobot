@@ -342,6 +342,7 @@ class BacktestResult:
     daily_blocks: int = 0
     pause_blocks: int = 0
     cap_blocks: int = 0
+    volume_blocks: int = 0
     trades_recorded: int = 0
     total_fees: Decimal = ZERO
     total_slippage: Decimal = ZERO
@@ -390,6 +391,7 @@ class BacktestResult:
             "daily_blocks": self.daily_blocks,
             "pause_blocks": self.pause_blocks,
             "cap_blocks": self.cap_blocks,
+            "volume_blocks": self.volume_blocks,
             "trades_recorded": self.trades_recorded,
             "total_fees": _money(self.total_fees),
             "total_slippage": _money(self.total_slippage),
@@ -497,6 +499,8 @@ def run_backtest(
         result.sizing = {
             "risk_per_trade_pct": strategy._num("risk_per_trade_pct", 2.0),
             "max_position_pct": strategy._num("max_position_pct", 20.0),
+            "volume_multiplier": strategy._num("volume_multiplier", 1.5),
+            "volume_window": strategy._int("volume_window", 20),
             "taker_fee_pct": float(TAKER_FEE_PCT),
             "slippage_pct": float(SLIPPAGE_PCT),
         }
@@ -714,6 +718,7 @@ def run_backtest(
         result.events = events
         result.pause_blocks = getattr(strategy, "_pause_blocks", 0)
         result.cap_blocks = getattr(strategy, "_cap_blocks", 0)
+        result.volume_blocks = getattr(strategy, "_volume_blocks", 0)
         result.trades_recorded = len(db.get_all_trades(limit=10000))
         result.total_fees = cumulative_fees
         result.total_slippage = cumulative_slippage
