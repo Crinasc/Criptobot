@@ -202,12 +202,8 @@ class ExecutionEngine:
         Vale para qualquer estratégia, inclusive posição externa
         importada (strategy_id="binance").
         """
-        for item in self.db.get_all_positions():
-            if (
-                item.status == "open"
-                and item.symbol == symbol
-                and item.stop_price <= 0
-            ):
+        for item in self.db.get_open_positions():
+            if item.symbol == symbol and item.stop_price <= 0:
                 return item
         return None
 
@@ -271,9 +267,7 @@ class ExecutionEngine:
         do preço atual registrado de cada uma. Deve ser chamado depois de
         gravar a posição atualizada no banco.
         """
-        open_positions = [
-            item for item in self.db.get_all_positions() if item.status == "open"
-        ]
+        open_positions = self.db.get_open_positions()
         return sum(
             self.wallet_manager._unrealized_for(
                 item, item.current_price or item.avg_entry_price
@@ -624,9 +618,7 @@ class ExecutionEngine:
         if not client.is_configured():
             return {**summary, "skipped": True, "reason": "cliente Futures não configurado"}
 
-        open_positions = [
-            p for p in self.db.get_all_positions() if p.status == "open"
-        ]
+        open_positions = self.db.get_open_positions()
         # Símbolos locais + BTCUSDT: sem posição local não há símbolo para
         # varrer, e sem um endpoint de "todas as posições" a reconciliação
         # só consegue descobrir posição externa no símbolo do escopo do
@@ -2422,21 +2414,27 @@ class ExecutionEngine:
 
 
     def update_position_price(self, strategy_id: str, current_price: float) -> Position | None:
-        """Atualiza preço atual da posição e P&L não realizado."""
+        """Atualiza preço atual da posição e P&L não realizado.
+
+        Só escreve no banco quando o preço mudou: com o preço igual ao
+        já gravado, a posição e o P&L não realizado guardados já são
+        exatamente os que seriam escritos — pular a escrita não perde
+        nada, nem numa queda (o valor no banco já é o valor novo).
+        """
         position = self.db.get_open_position(strategy_id)
         if not position:
             return None
-        
+        if float(position.current_price) == float(current_price):
+            return position
+
         updated = Position(
             **{**position.__dict__, "current_price": current_price}
         )
         self.db.update_position(updated)
-        
+
         # A carteira armazena o agregado de todas as posições, não apenas a
         # última que recebeu atualização de preço.
-        open_positions = [
-            item for item in self.db.get_all_positions() if item.status == "open"
-        ]
+        open_positions = self.db.get_open_positions()
         unrealized = sum(
             self.wallet_manager._unrealized_for(
                 item, item.current_price or item.avg_entry_price

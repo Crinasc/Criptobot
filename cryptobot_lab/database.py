@@ -367,6 +367,14 @@ class Database:
                     "ALTER TABLE positions ADD COLUMN exchange_stop_id TEXT NOT NULL DEFAULT ''"
                 )
 
+            # Índice por status: as leituras de "posições abertas" (motor a
+            # cada 10 s, dashboard a cada 15 s) passam a filtrar no SQL em
+            # vez de varrer todas as posições que já existiram (Lote 5).
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_positions_status "
+                "ON positions(status)"
+            )
+
             # Índice único parcial: no máximo UMA posição aberta por
             # estratégia (C10). Banco antigo com duplicata NÃO quebra a
             # inicialização: registra o problema (log + evento) e só
@@ -951,6 +959,43 @@ class Database:
         for row in rows:
             positions.append(self._position_from_row(row))
         return positions
+
+    def get_open_positions(self, strategy_id: str | None = None) -> list[Position]:
+        """Só as posições abertas, filtradas no SQL (com índice em status).
+
+        Mesmos objetos de ``get_all_positions``; quem só precisa das
+        abertas não varre mais as fechadas. Não muda comportamento, só
+        evita ler o histórico inteiro a cada ciclo do motor / refresh.
+        """
+        with self.connection() as connection:
+            if strategy_id:
+                rows = connection.execute(
+                    "SELECT * FROM positions WHERE status = 'open' "
+                    "AND strategy_id = ? ORDER BY id DESC",
+                    (strategy_id,)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM positions WHERE status = 'open' ORDER BY id DESC"
+                ).fetchall()
+        positions = []
+        for row in rows:
+            positions.append(self._position_from_row(row))
+        return positions
+
+    def count_trades(self, strategy_id: str | None = None) -> int:
+        """Quantos trades existem (para testes de "tela vazia", sem lê-los)."""
+        with self.connection() as connection:
+            if strategy_id:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM trades WHERE strategy_id = ?",
+                    (strategy_id,)
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM trades"
+                ).fetchone()
+        return int(row["total"]) if row is not None else 0
 
     # ==================== TRADES ====================
     def create_trade(self, trade: Trade) -> int:

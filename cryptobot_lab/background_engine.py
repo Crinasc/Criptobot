@@ -148,6 +148,13 @@ class BackgroundEngine:
         self.current_prices: dict[str, float] = {}
         # Último candle processado por símbolo/timeframe (evita processar 2x)
         self._last_candle_time_by_stream: dict[tuple[str, str], int] = {}
+        # Última busca de klines por símbolo/timeframe (ms): klines só são
+        # buscadas perto do fechamento do candle (Lote 5).
+        self._last_kline_fetch_ms: dict[tuple[str, str], int] = {}
+        # Cache de custos simulados por símbolo: a comissão muda raramente
+        # (TTL 1 h) e o último calculador bom serve de fallback quando a
+        # Binance falha, em vez de calcular a operação com custo zero.
+        self._cost_cache: dict[str, dict] = {}
         # Posições sem stop são avisadas uma vez no log (nunca devem existir).
         self._missing_stop_warned: set[int] = set()
         # Estratégias do banco sem código correspondente (avisar só uma vez).
@@ -250,12 +257,22 @@ class BackgroundEngine:
         except Exception:
             self.logger.exception("Falha na reconciliação periódica.")
 
+    # Comissão da Binance muda raramente: vale reutilizar por 1 h sem
+    # perguntar de novo. Livro e profundidade mudam a cada segundo e
+    # continuam sendo buscados frescos a cada avaliação de custo.
+    _COST_COMMISSION_TTL_SECONDS = 3600
+
     def _cost_calculator_for_symbol(self, symbol: str) -> CostCalculator | None:
         """Estima custos simulados com comissão e livro Futures atuais.
 
         Usa o cliente Futures: no Demo vale a chave do Demo validada; no
         Testnet, as chaves Futures próprias validadas. Sem conta validada,
         volta None e a operação simulada é calculada sem custos estimados.
+
+        Cache (Lote 5): a comissão é reutilizada por 1 h; se a Binance
+        falhar, volta o último calculador bom em vez de None — calcular
+        com custos de segundos atrás é melhor do que calcular com custo
+        zero em silêncio.
         """
         try:
             settings = self.db.load_settings()
@@ -278,18 +295,48 @@ class BackgroundEngine:
 
             from cryptobot_lab.futures_client import BinanceFuturesClient
 
-            client = BinanceFuturesClient(settings, timeout=5)
-            commission_result = client.get_account_commission(symbol)
-            book_result = client.get_book_ticker(symbol)
-            if not commission_result.get("success") or not book_result.get("success"):
-                self.logger.warning(
-                    "Custos simulados indisponíveis para %s; a operação será "
-                    "calculada sem custos estimados.",
-                    symbol,
-                )
-                return None
+            cached = self._cost_cache.get(symbol) or {}
+            cached_calculator = cached.get("calculator")
+            commission = cached.get("commission")
+            commission_ts = float(cached.get("commission_ts") or 0.0)
+            now = time.time()
 
-            commission = commission_result["data"]
+            client = BinanceFuturesClient(settings, timeout=5)
+            if commission is None or now - commission_ts >= self._COST_COMMISSION_TTL_SECONDS:
+                commission_result = client.get_account_commission(symbol)
+                if commission_result.get("success"):
+                    commission = commission_result["data"]
+                    commission_ts = now
+                elif commission is None:
+                    self.logger.warning(
+                        "Custos simulados indisponíveis para %s; a operação será "
+                        "calculada sem custos estimados.",
+                        symbol,
+                    )
+                    return cached_calculator
+                else:
+                    self.logger.warning(
+                        "Comissão indisponível para %s; usando a última comissão "
+                        "conhecida.",
+                        symbol,
+                    )
+
+            book_result = client.get_book_ticker(symbol)
+            if not book_result.get("success"):
+                if cached_calculator is not None:
+                    self.logger.warning(
+                        "Livro indisponível para %s; usando custos da última "
+                        "leitura.",
+                        symbol,
+                    )
+                else:
+                    self.logger.warning(
+                        "Custos simulados indisponíveis para %s; a operação será "
+                        "calculada sem custos estimados.",
+                        symbol,
+                    )
+                return cached_calculator
+
             book = book_result["data"]
             depth_result = client.get_depth(symbol)
             depth = None
@@ -302,7 +349,7 @@ class BackgroundEngine:
                     estimate_avg_price=raw_depth["estimate_avg_price"],
                 )
 
-            return CostCalculator(
+            calculator = CostCalculator(
                 commission=CommissionInfo(
                     symbol=symbol,
                     maker_commission=commission["maker_commission"],
@@ -326,12 +373,18 @@ class BackgroundEngine:
                 ),
                 depth=depth,
             )
+            self._cost_cache[symbol] = {
+                "commission": commission,
+                "commission_ts": commission_ts,
+                "calculator": calculator,
+            }
+            return calculator
         except Exception:
             self.logger.exception(
                 "Falha ao carregar custos simulados para %s; custos não serão estimados.",
                 symbol,
             )
-            return None
+            return self._cost_cache.get(symbol, {}).get("calculator")
 
     def _init_market_client(self):
         """Inicializa cliente público no ambiente ativo (USD-M Futures)."""
@@ -649,8 +702,7 @@ class BackgroundEngine:
         symbols = {strategy.symbol for strategy in self.strategies.values()}
         symbols.update(
             position.symbol
-            for position in self.db.get_all_positions()
-            if position.status == "open"
+            for position in self.db.get_open_positions()
         )
         return sorted(symbols) or ["BTCUSDT"]
 
@@ -688,11 +740,7 @@ class BackgroundEngine:
 
     def _open_positions(self) -> list[Position]:
         try:
-            return [
-                position
-                for position in self.db.get_all_positions()
-                if position.status == "open"
-            ]
+            return self.db.get_open_positions()
         except Exception as exc:
             self.logger.warning(f"Falha ao ler posições abertas: {exc}")
             return []
@@ -825,6 +873,37 @@ class BackgroundEngine:
             pass
         return 5
 
+    # Janela após o fechamento do candle em que ainda vale buscar klines
+    # (cobre relógio local levemente adiantado e falha isolada de rede).
+    _KLINE_FETCH_GRACE_MS = 120_000
+
+    def _should_fetch_candle_stream(
+        self, symbol: str, timeframe: str, now_ms: int
+    ) -> bool:
+        """True quando vale a pena buscar klines deste stream agora.
+
+        Antes, cada ciclo de 10 s buscava klines de todos os streams
+        (~12 chamadas/min), quase sempre devolvendo o mesmo candle já
+        processado. Agora só se busca quando um candle novo pode ter
+        fechado: logo após o fechamento, ou se faz mais de um timeframe
+        inteiro sem buscar (rede de segurança para pausa da VM ou falha
+        de rede na janela). Só os indicadores usam o candle fechado; a
+        checagem de preço a cada 10 s e a de stop não mudam.
+        """
+        key = (symbol, timeframe)
+        tf_ms = self._timeframe_minutes(timeframe) * 60_000
+        if tf_ms <= 0:
+            return True
+        last_fetch = self._last_kline_fetch_ms.get(key, 0)
+        if now_ms - last_fetch >= tf_ms:
+            return True
+        last_close_ms = (now_ms // tf_ms) * tf_ms
+        if now_ms - last_close_ms > self._KLINE_FETCH_GRACE_MS:
+            return False
+        # O último candle fechado (pelo relógio) ainda não foi processado?
+        last_closed_open_ms = last_close_ms - tf_ms
+        return last_closed_open_ms > self._last_candle_time_by_stream.get(key, 0)
+
     def _check_and_process_candle(self):
         """Verifica se há candle fechado novo em cada símbolo/timeframe ativo."""
         streams = set()
@@ -838,10 +917,14 @@ class BackgroundEngine:
             streams,
             key=lambda item: (-self._timeframe_minutes(item[1]), item[0], item[1]),
         )
+        now_ms = int(time.time() * 1000)
         for symbol, timeframe in ordered:
+            if not self._should_fetch_candle_stream(symbol, timeframe, now_ms):
+                continue
             candle = self._fetch_closed_candle(symbol, timeframe)
             if candle is None:
                 continue
+            self._last_kline_fetch_ms[(symbol, timeframe)] = now_ms
             key = (symbol, timeframe)
             if candle.timestamp <= self._last_candle_time_by_stream.get(key, 0):
                 continue

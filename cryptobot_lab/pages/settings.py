@@ -476,11 +476,7 @@ def settings(database: Database, settings_obj: Settings, logger: logging.Logger,
     """Configurações de API (só USD-M Futures)."""
     page_title("Configurações")
     theme_options_block(theme=theme, page="configuracoes")
-    open_positions = [
-        position
-        for position in database.get_all_positions()
-        if position.status == "open"
-    ]
+    open_positions = database.get_open_positions()
     has_open_positions = bool(open_positions)
     execution_context_locked = has_open_positions or settings_obj.bot_enabled
     st.caption(
