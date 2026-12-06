@@ -1721,7 +1721,10 @@ class ExecutionEngine:
         A estratégia só decide (``Signal`` com tipo, preço, quantidade e
         stop); quem executa é o motor: a entrada passa pelo porteiro de
         risco e vai ao executor; o fechamento vai direto ao executor.
-        Sinais NONE/UPDATE_STOP não executam nada.
+        Sinais NONE/UPDATE_STOP não executam nada. O CLOSE (Lote 9)
+        fecha a posição pelo executor e, quando o sinal traz a entrada
+        da inversão, abre a posição contrária — essa nova entrada passa
+        pelo porteiro normalmente e pode ser travada pela regra do dia.
         """
         # Import local: strategy.py importa este módulo (ExecutionEngine).
         from cryptobot_lab.core.strategy import SignalType
@@ -1743,15 +1746,64 @@ class ExecutionEngine:
                 stop_price=signal.stop_price,
             )
         if signal.type is SignalType.CLOSE:
+            # Fechar é redução: o porteiro sempre libera
+            # (``authorize_close``); a regra do dia nunca trava um
+            # fechamento. Só a NOVA entrada da inversão, abaixo, passa
+            # pelo porteiro normalmente e pode ser travada.
+            self.risk_gate.authorize_close()
             position = self.db.get_open_position(strategy_id)
             if position is None:
                 return ExecutionResult(False, "Sem posição aberta para fechar.")
             if position.side == "long":
-                return self.execute_sell(
+                close_result = self.execute_sell(
                     strategy_id, symbol, signal.price, close_position=True
                 )
-            return self.execute_buy(
-                strategy_id, symbol, signal.price, quantity=position.quantity
+            else:
+                close_result = self.execute_buy(
+                    strategy_id, symbol, signal.price, quantity=position.quantity
+                )
+            if not close_result.success:
+                return close_result
+            # Inversão (Lote 9): a estratégia decidiu a virada e mandou
+            # a entrada contrária junto no sinal. Sem ela, fecha só.
+            metadata = signal.metadata or {}
+            reverse_side = metadata.get("reverse_side")
+            reverse_qty = metadata.get("reverse_quantity") or 0.0
+            reverse_stop = metadata.get("reverse_stop_price") or 0.0
+            if reverse_side not in ("long", "short") or reverse_qty <= 0:
+                return close_result
+            if reverse_side == "long":
+                entry_result = self.execute_buy(
+                    strategy_id,
+                    symbol,
+                    signal.price,
+                    reverse_qty,
+                    stop_price=reverse_stop,
+                )
+            else:
+                entry_result = self.execute_sell(
+                    strategy_id,
+                    symbol,
+                    signal.price,
+                    reverse_qty,
+                    stop_price=reverse_stop,
+                )
+            if entry_result.success:
+                return ExecutionResult(
+                    True,
+                    f"{close_result.message} | Inversão: {entry_result.message}",
+                    position=entry_result.position,
+                    trade=entry_result.trade,
+                    wallet=entry_result.wallet,
+                    cost_breakdown=entry_result.cost_breakdown,
+                )
+            return ExecutionResult(
+                True,
+                f"{close_result.message} | Inversão travada: {entry_result.message}",
+                position=close_result.position,
+                trade=close_result.trade,
+                wallet=close_result.wallet,
+                cost_breakdown=close_result.cost_breakdown,
             )
         return ExecutionResult(False, "Sinal sem execução (NONE/UPDATE_STOP).")
 

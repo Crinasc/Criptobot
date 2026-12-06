@@ -2,12 +2,13 @@
 
 App local Streamlit + motor de trading. Código e respostas ao usuário em português. Não há linter, typecheck nem pytest configurados: a suíte é `unittest`.
 
-## Estado atual (pós-PRs #1 a #10, main `3e7449a5` + Lote 8 em PR)
+## Estado atual (pós-PRs #1 a #11, main `b37fddcc` + Lote 9 Decisão 1 em PR)
 
 - O projeto é **só Futures (USD-M)**: todo o código Spot foi removido (PR #2). Não existe mais produto Spot, tela Spot nem cliente Spot.
 - Os 5 achados críticos da auditoria foram corrigidos (PR #3): expiração da direção do 15m após 30 min (2 candles) sem candle novo (NF5); trava contra dois motores na mesma base (`engine.lock`) + índice único de posição aberta (B4.5/C10); stop com `clientAlgoId` único e reconciliação de stops órfãos (N1/S2.3); retry com espera para erros 429/-1003/timeout da Binance, até 3 tentativas (B4.1/I10); posição importada sem stop bloqueia novas entradas no símbolo, sem criar stop automático (S2.6).
 - Limpeza concluída em lotes (PRs #4 a #10): docs corrigidos e `kilo.json` removido (PR #4); código morto apagado (PR #5); chaves Testnet Spot mortas removidas (PR #6); duplicados unificados (PR #7); desempenho do dashboard e do motor (PR #8); pastas reorganizadas (PR #9); FIFO long/short reescrito (PR #10). Suíte: **247 testes passando**.
-- Lote 8 (separar decidir de executar + porteiro único de risco, PR para revisão, sem merge): estratégia só decide, `RiskGate` (`core/risk.py`) autoriza ou trava a entrada, `OrderExecutor` (`core/execution.py`) envia a ordem, confere o fill e registra o que executou; o motor (`core/engine.py`) orquestra. Nenhum parâmetro, sinal ou regra mudou. Suíte: **263 testes passando** (247 + 16 novos).
+- Lote 8 (separar decidir de executar + porteiro único de risco) foi juntado (PR #11, main `b37fddcc`): estratégia só decide, `RiskGate` (`core/risk.py`) autoriza ou trava a entrada, `OrderExecutor` (`core/execution.py`) envia a ordem, confere o fill e registra o que executou; o motor (`core/engine.py`) orquestra. Nenhum parâmetro, sinal ou regra mudou. Suíte: **263 testes passando** (247 + 16 novos).
+- Lote 9 — Decisão 1 (CLOSE na trend_trail, PR para revisão, sem merge): com posição aberta, se o 15m e o 5m virarem para o lado contrário e o candle de 5m confirmar, a estratégia emite `SignalType.CLOSE` — fecha a posição com lucro ou prejuízo (a tese morreu) e inverte se a entrada contrária passar pelo porteiro; o fechamento nunca é travado pela regra do dia, só a nova entrada pode ser. Nenhum parâmetro de trailing/stop, regra diária ou tamanho mudou. Suíte: **273 testes passando** (263 + 10 novos).
 - Limite de perda do dia (`cryptobot_lab/core/daily_loss.py`): limite = maior entre 2% do patrimônio total e 50% do lucro já feito no dia (UTC); quando bate, sem novas entradas no dia, posições abertas seguem protegidas pelo stop.
 
 ## Árvore de pastas (Lote 6)
@@ -69,7 +70,7 @@ Use o interpretador do venv, não o `python` global:
 - Toda entrada exige `stop_price > 0`. No Futures há short real: `execute_sell` abre venda com stop acima e `execute_buy` fecha com `reduce_only`.
 - O stop é local: o motor checa o preço a cada 10s e também o `low/high` de cada candle fechado. As estratégias não fecham posição sozinhas.
 - No Futures Demo o stop também é enviado como `STOP_MARKET` (`closePosition=true`). O trailing cancela a ordem antiga e envia a nova; se a corretora recusar, o stop local antigo continua valendo.
-- `TrendTrailStrategy` (`trend_trail`) usa `higher_timeframe` (padrão `15m`) como filtro de direção: EMA 21/55 + ADX no 15m liberam long ou short, e o candle de 5m dá o gatilho (rompimento Donchian ou reversão pós-stop). O warm-up busca os dois timeframes; o motor processa o 15m antes do 5m no mesmo ciclo.
+- `TrendTrailStrategy` (`trend_trail`) usa `higher_timeframe` (padrão `15m`) como filtro de direção: EMA 21/55 + ADX no 15m liberam long ou short, e o candle de 5m dá o gatilho (rompimento Donchian ou reversão pós-stop). O warm-up busca os dois timeframes; o motor processa o 15m antes do 5m no mesmo ciclo. Com posição aberta, a virada confirmada (15m e 5m virados + candle de confirmação) emite CLOSE: o motor fecha pelo executor e inverte se o porteiro liberar a nova entrada; o fechamento em si nunca é travado pela regra do dia.
 - Após um stop, `notify_stop_out` guarda lado e timestamp; a reversão só é aceita no candle seguinte dentro da janela (`reversal_window_candles`) e com confirmação do 5m.
 - `strategies_seeded` em `settings`: as estratégias padrão são criadas uma única vez. Excluir uma estratégia é definitivo; `initialize()` não a recria.
 - Estratégia do banco sem classe correspondente não entra no motor, mas uma posição aberta dela continua protegida pelo stop (varredura de todas as posições abertas).

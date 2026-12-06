@@ -127,9 +127,14 @@ class StrategyBase(ABC):
         O motor (``BackgroundEngine``) chama este método quando o
         executor confirma a entrada (Lote 8): a estratégia volta a saber
         que tem posição aberta e limpa o registro de stop anterior, como
-        fazia quando executava a ordem ela mesma.
+        fazia quando executava a ordem ela mesma. Quando o resultado é
+        um fechamento (Lote 9: CLOSE sem inversão), a posição recebida
+        está fechada e a estratégia passa a não ter posição.
         """
-        self.position = position
+        if position.status == "closed":
+            self.position = None
+        else:
+            self.position = position
         self._stop_out_side = ""
 
     # ---------- risco ----------
@@ -482,6 +487,9 @@ class TrendTrailStrategy(StrategyBase):
     Entrada normal: tendência (EMA + ADX/DI) alinhada a um rompimento Donchian.
     Reversão: depois de um stop, aceita a direção oposta se a tendência virar e
     o candle confirmar, dentro de uma janela de poucos candles.
+    Saída por virada (Lote 9): com posição aberta, se o 15m e o 5m virarem
+    para o lado contrário e o candle de 5m confirmar, emite CLOSE — fecha
+    a posição (com lucro ou prejuízo) e inverte se a entrada permitir.
     """
 
     def __init__(
@@ -602,6 +610,22 @@ class TrendTrailStrategy(StrategyBase):
         short_trend = strong and ema_fast < ema_slow and adx.minus_di > adx.plus_di
         return long_trend, short_trend
 
+    def _confirmation_candle(self, candle: Candle, side: str) -> bool:
+        """Candle de confirmação da direção ``side`` no 5m.
+
+        É o mesmo critério que a reversão pós-stop já usava: o candle
+        fecha a favor da direção nova (acima da abertura e acima da EMA
+        rápida, para long; abaixo das duas, para short). A virada só
+        vale com o candle fechado — um pavio no meio do candle não
+        confirma nada.
+        """
+        ema_fast = self.indicators.ema_fast.get_last() if self.indicators.ema_fast else None
+        if ema_fast is None:
+            return False
+        if side == "long":
+            return candle.close > candle.open and candle.close > ema_fast
+        return candle.close < candle.open and candle.close < ema_fast
+
     def _reversal_confirmed(self, candle: Candle, side: str) -> bool:
         if self._stop_out_side not in ("long", "short") or self._stop_out_side == side:
             return False
@@ -613,12 +637,34 @@ class TrendTrailStrategy(StrategyBase):
             if elapsed_candles > window:
                 self._stop_out_side = ""
                 return False
-        ema_fast = self.indicators.ema_fast.get_last() if self.indicators.ema_fast else None
-        if ema_fast is None:
-            return False
-        if side == "long":
-            return candle.close > candle.open and candle.close > ema_fast
-        return candle.close < candle.open and candle.close < ema_fast
+        return self._confirmation_candle(candle, side)
+
+    def _close_on_reversal(self, candle: Candle) -> str:
+        """Devolve o lado da inversão quando a virada é confirmada.
+
+        Critério do CLOSE (Lote 9 — Decisão 1), o mesmo da reversão de
+        entrada, sem inventar indicador novo: a direção do 15m virou
+        para o lado contrário ao da posição aberta, a tendência do 5m
+        também virou para esse lado e o candle de 5m que acabou de
+        fechar confirma a direção nova (``_confirmation_candle``).
+        Sem stop anterior: a posição ainda está aberta, então não há
+        janela de reversão pós-stop — a confirmação é a virada dos dois
+        timeframes mais o candle de confirmação. Devolve "" quando a
+        virada não está confirmada (posição continua, só com trailing).
+        """
+        if self.position is None:
+            return ""
+        reverse_side = "short" if self.position.side == "long" else "long"
+        if self._htf_trend != reverse_side:
+            return ""
+        long_trend, short_trend = self._trend()
+        if reverse_side == "long" and not long_trend:
+            return ""
+        if reverse_side == "short" and not short_trend:
+            return ""
+        if not self._confirmation_candle(candle, reverse_side):
+            return ""
+        return reverse_side
 
     def _enter(self, candle: Candle, side: str, atr: float, reason: str) -> Signal:
         multiplier = self._num("atr_multiplier_stop", 2.0)
@@ -646,6 +692,42 @@ class TrendTrailStrategy(StrategyBase):
         self._sync_position(candle)
         atr = vals.get("atr") or 0.0
         if self.position:
+            # CLOSE (Lote 9 — Decisão 1): virada confirmada fecha a
+            # posição, com lucro ou com prejuízo (a tese da operação
+            # morreu: segurar esperando o stop sairia mais caro). A
+            # entrada da inversão vai junto no sinal, em metadata, para
+            # o motor executar depois de fechar — e ela passa pelo
+            # porteiro normalmente, podendo ser travada pela regra do
+            # dia. Sem inversão viável (ex.: tamanho zero), fecha só.
+            reverse_side = self._close_on_reversal(candle)
+            if reverse_side:
+                reverse = self._enter(
+                    candle,
+                    reverse_side,
+                    atr,
+                    "virada confirmada: fechando e invertendo para "
+                    + ("compra" if reverse_side == "long" else "venda"),
+                )
+                metadata: dict = {
+                    "reverse_side": reverse_side,
+                    "reverse_reason": (
+                        "virada confirmada no 15m e no 5m com candle de "
+                        "confirmação"
+                    ),
+                }
+                if reverse.type is not SignalType.NONE and self._entry_gate():
+                    metadata["reverse_quantity"] = reverse.quantity
+                    metadata["reverse_stop_price"] = reverse.stop_price
+                return Signal(
+                    SignalType.CLOSE,
+                    candle.close,
+                    reason=(
+                        "virada confirmada: 15m e 5m viraram para "
+                        + ("baixa" if reverse_side == "short" else "alta")
+                        + " — fechando a posição"
+                    ),
+                    metadata=metadata,
+                )
             if self.position.side == "long":
                 self._trail_stop(
                     candle.close,
