@@ -16,11 +16,17 @@ from typing import Optional
 from cryptobot_lab.data.database import Database, Position
 from cryptobot_lab.core.engine import ExecutionEngine
 from cryptobot_lab.core.indicators import Candle, Indicators
-from cryptobot_lab.money import to_money
+from cryptobot_lab.money import ZERO, to_money
 
 logger = logging.getLogger(__name__)
 
 QTY_STEP = Decimal("0.00001")
+
+# Taxa taker da Binance Futures (0,04% por lado — Lote 9, Decisão 5):
+# entra na conta do tamanho, como o Jesse faz. A perda no stop tem
+# taxa de entrada e taxa de saída; o tamanho é calculado para caber
+# no risco MESMO depois das duas.
+TAKER_FEE_RATE = Decimal("0.0004")
 
 # Pausa após o stop (Lote 9 — Decisão 2, ideia do Freqtrade): depois que
 # um stop fecha uma posição, nenhuma NOVA entrada acontece nos próximos
@@ -106,6 +112,10 @@ class StrategyBase(ABC):
         # Quantas entradas a pausa já bloqueou (só contagem, para o log e
         # o backtest: quantas operações a pausa evitou).
         self._pause_blocks = 0
+        # Quantas entradas o teto de 20% já cortou (Lote 9 — Decisão 5):
+        # só contagem, para o log e o backtest — quantas vezes o tamanho
+        # calculado pelo risco passou do teto e entrou com 20%.
+        self._cap_blocks = 0
         # Último candle do timeframe superior já processado.
         self._htf_last_ts = 0
 
@@ -221,45 +231,120 @@ class StrategyBase(ABC):
         self._stop_out_side = ""
 
     # ---------- risco ----------
-    def _trading_equity(self) -> float:
-        """Patrimônio disponível para dimensionar a posição (float).
+    def _trading_equity(self) -> Decimal:
+        """Patrimônio para dimensionar a posição (Decimal, não float).
 
-        O dimensionamento é decisão de QUANTIDADE, não contabilidade:
-        o patrimônio em Decimal vira float aqui, na fronteira, e o
-        tamanho da ordem continua sendo arredondado com Decimal
-        (``_sized_quantity``). Nenhum dinheiro é guardado como float.
+        O dimensionamento é conta de DINHEIRO (patrimônio, risco, taxas),
+        então é feito em Decimal do começo ao fim (Lote 9 — Decisão 4):
+        a carteira já guarda Decimal, e nada aqui passa por float. Só a
+        quantidade final (BTC) volta a ser float, porque quantidade não
+        é dinheiro — e o arredondamento do passo continua em Decimal.
         """
         wallet = self.db.load_wallet()
-        return float(max(0, wallet.available_balance + wallet.invested_capital))
+        return max(ZERO, wallet.available_balance + wallet.invested_capital)
+
+    def _sizing_breakdown(
+        self, entry_price: float, stop_price: float, side: str = "long"
+    ) -> dict:
+        """Conta do tamanho, passo a passo, tudo em Decimal.
+
+        Fórmula (Lote 9 — Decisão 5, ideia do Jesse):
+
+            valor em risco = patrimônio × risco por operação (2%)
+            taxa por unidade = 0,04% × (preço de entrada + preço do stop)
+            qtd. pelo risco = valor em risco ÷ (distância até o stop + taxa)
+            qtd. pelo teto = patrimônio × 20% ÷ preço de entrada
+            qtd. pelo caixa = saldo livre ÷ preço de entrada
+            quantidade = menor das três
+
+        A taxa entra no denominador: se o stop bater, a perda é
+        ``quantidade × distância + taxas de entrada e saída`` — com a
+        taxa na conta, essa perda fica dentro do risco planejado, e não
+        um pouco acima dele. A taxa de saída usa o preço do stop (o
+        preço de saída se o stop bater), que é o pior caso.
+
+        Devolve {} quando o stop é inválido (zero, ausente ou do lado
+        errado): sem stop conhecido não há conta — a entrada não
+        acontece (ver ``_sized_quantity``). Os valores devolvidos são
+        Decimal, exceto ``capped`` (bool).
+        """
+        if entry_price <= 0 or stop_price <= 0:
+            return {}
+        if side == "long" and stop_price >= entry_price:
+            return {}
+        if side == "short" and stop_price <= entry_price:
+            return {}
+        entry = to_money(entry_price)
+        stop = to_money(stop_price)
+        stop_distance = abs(entry - stop)
+        if stop_distance <= 0:
+            return {}
+
+        wallet = self.db.load_wallet()
+        equity = self._trading_equity()
+        available = max(ZERO, wallet.available_balance)
+        risk_pct = Decimal(str(self._num("risk_per_trade_pct", 2.0)))
+        max_pct = Decimal(str(self._num("max_position_pct", 20.0)))
+
+        risk_amount = equity * risk_pct / Decimal(100)
+        fee_per_unit = TAKER_FEE_RATE * (entry + stop)
+        qty_by_risk = (
+            risk_amount / (stop_distance + fee_per_unit)
+            if risk_amount > 0
+            else ZERO
+        )
+        qty_by_cap = equity * max_pct / Decimal(100) / entry
+        qty_by_cash = available / entry
+        quantity = min(qty_by_risk, qty_by_cap, qty_by_cash)
+        return {
+            "equity": equity,
+            "risk_amount": risk_amount,
+            "stop_distance": stop_distance,
+            "fee_per_unit": fee_per_unit,
+            "qty_by_risk": qty_by_risk,
+            "qty_by_cap": qty_by_cap,
+            "qty_by_cash": qty_by_cash,
+            "quantity": quantity,
+            # True quando o teto de 20% é quem manda no tamanho.
+            "capped": qty_by_cap <= qty_by_risk and qty_by_cap <= qty_by_cash,
+        }
 
     def _sized_quantity(
         self, entry_price: float, stop_price: float, side: str = "long"
     ) -> float:
-        """Quantidade por risco (%), limitada por max_position_pct e saldo livre."""
-        if entry_price <= 0 or stop_price <= 0:
-            return 0.0
-        if side == "long" and stop_price >= entry_price:
-            return 0.0
-        if side == "short" and stop_price <= entry_price:
-            return 0.0
-        stop_distance = abs(entry_price - stop_price)
-        if stop_distance <= 0:
-            return 0.0
+        """Quantidade da entrada pelo risco, com teto de 20% (Lote 9 — Decisão 5).
 
-        wallet = self.db.load_wallet()
-        equity = self._trading_equity()
-        risk_pct = self._num("risk_per_trade_pct", 2.0)
-        max_pct = self._num("max_position_pct", 15.0)
+        O tamanho não é mais fixo: sai da conta de ``_sizing_breakdown``
+        (risco de 2% do patrimônio ÷ distância até o stop, com a taxa
+        incluída), limitado pelo teto de 20% do patrimônio e pelo saldo
+        livre. A quantidade é arredondada para baixo no passo da
+        Binance (0,00001 BTC).
 
-        qty_by_risk = equity * (risk_pct / 100.0) / stop_distance
-        qty_by_cap = equity * (max_pct / 100.0) / entry_price
-        qty_by_cash = max(0.0, float(wallet.available_balance)) / entry_price
-        qty = min(qty_by_risk, qty_by_cap, qty_by_cash)
-        if qty <= 0:
+        Casos de borda (decididos e documentados no PR):
+        - Distância do stop muito pequena: o tamanho pelo risco explode,
+          mas o teto de 20% corta — a entrada sai com 20%, nunca mais.
+        - Distância do stop muito grande: o tamanho fica minúsculo, e a
+          entrada acontece mesmo assim, com o tamanho pequeno — o risco
+          continua limitado a 2%. Só não entra quando o tamanho
+          arredonda para zero (menor que 1 passo de 0,00001 BTC).
+        - Stop desconhecido ou inválido (zero, ausente, do lado errado):
+          não há conta possível — devolve 0 e a entrada não acontece.
+          No fluxo normal isso não ocorre (toda entrada calcula o stop
+          por ATR antes de dimensionar); o zero é a trava de segurança.
+        """
+        breakdown = self._sizing_breakdown(entry_price, stop_price, side)
+        if not breakdown:
             return 0.0
-
+        quantity = breakdown["quantity"]
+        if quantity <= 0:
+            return 0.0
         step = QTY_STEP
-        return float((Decimal(str(qty)) // step) * step)
+        sized = (quantity // step) * step
+        if sized <= 0:
+            return 0.0
+        if breakdown["capped"]:
+            self._cap_blocks += 1
+        return float(sized)
 
     def _entry_gate(self) -> bool:
         """Trava global de 1 posição por símbolo."""

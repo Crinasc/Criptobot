@@ -559,7 +559,7 @@ class Database:
                                 "atr_multiplier_stop": 2.0,
                                 "trailing_atr_multiplier": 1.5,
                                 "reverse_confirm_candles": 3,
-                                "risk_per_trade_pct": 1.0,
+                                "risk_per_trade_pct": 2.0,
                                 "max_position_pct": 20.0,
                             }
                         ),
@@ -603,6 +603,57 @@ class Database:
                     "Estratégia antiga substituída pela trend_trail "
                     "(única estratégia do robô).",
                 )
+
+            # Lote 9 — Decisão 5: risco por operação 1% -> 2% (escolha
+            # do Cristiano, 2026-12-06) e teto de 20% garantido nos
+            # parâmetros. O banco do Cristiano já nasceu com o padrão
+            # antigo (1,0%): só trocar o seed não mudaria nada para
+            # ele. Por isso, na abertura do app, bancos que ainda têm
+            # o padrão antigo passam para 2,0% sozinhos. Quem já mudou
+            # o risco para outro valor mantém o valor dele — só o
+            # padrão antigo (exatamente 1,0) é atualizado. Parâmetro
+            # ausente é preenchido com o padrão novo.
+            row = connection.execute(
+                "SELECT parameters FROM strategies WHERE id = 'trend_trail'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    params = json.loads(row["parameters"] or "{}")
+                except (TypeError, ValueError):
+                    params = {}
+                if not isinstance(params, dict):
+                    params = {}
+                changed = []
+                old_risk = params.get("risk_per_trade_pct")
+                if old_risk is None:
+                    params["risk_per_trade_pct"] = 2.0
+                    changed.append("risco por operação definido em 2,0%")
+                else:
+                    try:
+                        old_risk_value = float(old_risk)
+                    except (TypeError, ValueError):
+                        old_risk_value = None
+                    if old_risk_value == 1.0:
+                        params["risk_per_trade_pct"] = 2.0
+                        changed.append(
+                            "risco por operação atualizado de 1,0% para 2,0%"
+                        )
+                if params.get("max_position_pct") is None:
+                    params["max_position_pct"] = 20.0
+                    changed.append("teto por entrada definido em 20,0%")
+                if changed:
+                    connection.execute(
+                        "UPDATE strategies SET parameters = ? "
+                        "WHERE id = 'trend_trail'",
+                        (json.dumps(params),),
+                    )
+                    self._event(
+                        connection,
+                        "Sistema",
+                        "Lote 9 — Decisão 5 (tamanho pelo risco): "
+                        + "; ".join(changed)
+                        + ".",
+                    )
 
     def load_settings(self) -> Settings:
         with self.connection() as connection:
