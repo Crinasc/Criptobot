@@ -16,6 +16,10 @@ O que estes testes garantem:
 - o multiplicador (1,5) e a janela (20) são configurações guardadas no
   banco e lidas pela estratégia; banco antigo ganha os padrões sozinho;
 - multiplicador ou janela zerados desligam o filtro.
+- o histórico guardado acompanha a janela configurada (correção do
+  achado Codex P2 no PR #18): janela 75 e janela 100 entram
+  normalmente; a janela 20 continua igual (histórico de 75 candles);
+  aumentar a janela na tela e reiniciar o motor não trava o robô.
 """
 
 import json
@@ -109,6 +113,117 @@ class VolumeFilterTests(unittest.TestCase):
         position = self.db.get_open_position("trend_trail")
         self.assertIsNotNone(position)
         return position
+
+    def _strategy_with_window(self, window):
+        """Estratégia nova lendo a janela do banco.
+
+        É o que acontece ao vivo quando o Cristiano muda a janela na
+        tela de Estratégias e salva: a tela grava no banco e reinicia
+        o motor, e a próxima estratégia já nasce com o histórico do
+        tamanho da janela nova.
+        """
+        params = json.loads(self.db.get_strategy("trend_trail").parameters)
+        params["volume_window"] = window
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE strategies SET parameters = ? WHERE id = 'trend_trail'",
+                (json.dumps(params),),
+            )
+            conn.commit()
+        return TrendTrailStrategy(self.db, self.engine)
+
+    def _use_window(self, window):
+        """Troca a estratégia do teste por uma com a janela pedida."""
+        self.strategy = self._strategy_with_window(window)
+        # Como no setUp: entradas desligadas durante o aquecimento,
+        # para os candles do aquecimento não contarem como bloqueios.
+        self.strategy.entries_enabled = False
+        return self.strategy
+
+    # ---------- janela grande (correção do achado Codex P2, PR #18) ----------
+    def test_janela_75_entra_normalmente(self):
+        # A armadilha: o histórico guardava só 75 candles, e a janela
+        # 75 precisa de 76 (75 anteriores + o atual). Antes da correção
+        # a média vinha vazia e TODOS os rompimentos eram bloqueados,
+        # sem avisar. Agora o histórico tem 76 e o rompimento entra.
+        self._use_window(75)
+        self.assertEqual(self.strategy.indicators.candles.maxlen, 76)
+        self._feed_htf("up")
+        self._feed_5m("up")
+        self.assertEqual(self.strategy._previous_volume_average(75), 100.0)
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(
+            self._breakout_candle("up", BASE_TS + 130 * 300_000, volume=200.0)
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        self.assertEqual(self.strategy._volume_blocks, 0)
+
+    def test_janela_100_entra_normalmente(self):
+        # O campo da tela aceita até 100: com janela 100 o histórico
+        # tem 101 candles, a média dos 100 anteriores é 100 e o
+        # rompimento com volume 200 entra — o robô não trava.
+        self._use_window(100)
+        self.assertEqual(self.strategy.indicators.candles.maxlen, 101)
+        self._feed_htf("up")
+        self._feed_5m("up")
+        self.assertEqual(self.strategy._previous_volume_average(100), 100.0)
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(
+            self._breakout_candle("up", BASE_TS + 130 * 300_000, volume=200.0)
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        self.assertEqual(self.strategy._volume_blocks, 0)
+
+    def test_janela_20_continua_igual(self):
+        # Com a janela padrão nada muda: o histórico continua com 75
+        # candles (o piso de sempre) e o rompimento com volume alto
+        # entra como antes da correção.
+        self.assertEqual(self.strategy.indicators.candles.maxlen, 75)
+        self._feed_htf("up")
+        self._feed_5m("up")
+        self.assertEqual(self.strategy._previous_volume_average(20), 100.0)
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(
+            self._breakout_candle("up", BASE_TS + 130 * 300_000, volume=200.0)
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        self.assertEqual(self.strategy._volume_blocks, 0)
+
+    def test_aumentar_janela_para_100_na_tela_e_o_filtro_continua(self):
+        # O fluxo da tela: começa com janela 20 (histórico de 75),
+        # o Cristiano aumenta para 100 e salva, o motor reinicia e a
+        # estratégia nova já nasce com histórico de 101 — o filtro
+        # continua funcionando e o rompimento entra.
+        self.assertEqual(self.strategy.indicators.candles.maxlen, 75)
+        self._use_window(100)
+        self.assertEqual(self.strategy.indicators.candles.maxlen, 101)
+        self._feed_htf("up")
+        self._feed_5m("up")
+        self.strategy.entries_enabled = True
+
+        signal = self.strategy.on_candle_closed(
+            self._breakout_candle("up", BASE_TS + 130 * 300_000, volume=200.0)
+        )
+
+        self.assertEqual(signal.type, SignalType.BUY)
+        self.assertEqual(self.strategy._volume_blocks, 0)
+
+    def test_historico_acompanha_a_janela(self):
+        # A regra do tamanho: histórico = maior entre o piso de 75
+        # candles e a janela + 1 (o candle atual também fica guardado).
+        cases = {0: 75, 20: 75, 50: 75, 74: 75, 75: 76, 100: 101}
+        for window, expected in cases.items():
+            with self.subTest(window=window):
+                strategy = self._strategy_with_window(window)
+                self.assertEqual(
+                    strategy.indicators.candles.maxlen, expected
+                )
 
     # ---------- rompimento com volume ----------
     def test_rompimento_com_volume_alto_entra_long(self):

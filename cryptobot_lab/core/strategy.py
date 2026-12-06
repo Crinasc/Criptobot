@@ -507,6 +507,16 @@ class TrendTrailStrategy(StrategyBase):
             atr_period=self._int("atr_period", 14),
             adx_period=self._int("adx_period", 14),
             donchian_period=self._int("donchian_period", 20),
+            # O histórico tem que acompanhar a janela do filtro de
+            # volume (janela + o candle atual): com a janela padrão
+            # (20) nada muda (piso de 75 candles); com janela 75 ou
+            # 100 o robô passa a guardar 76 ou 101 candles. Antes, o
+            # histórico parado em 75 fazia a janela 75+ nunca achar
+            # candles suficientes e bloquear TODOS os rompimentos, sem
+            # avisar (achado Codex P2 no PR #18). Ao mudar a janela na
+            # tela, o motor reinicia e a nova estratégia já nasce com
+            # o histórico do tamanho certo.
+            min_history=self._int("volume_window", 20) + 1,
         )
         # Indicadores do timeframe superior: só direção, sem gatilho de entrada.
         self.htf_indicators = Indicators(
@@ -747,9 +757,12 @@ class TrendTrailStrategy(StrategyBase):
           só decide se a entrada por rompimento acontece ou não.
         - Sem base de comparação (poucos candles anteriores) ou com
           média zero, o filtro trava: sem régua, não há como confirmar.
-          Na prática isso não acontece — a entrada já exige os
-          indicadores prontos (55 candles de EMA lenta), então a janela
-          de 20 sempre está cheia quando o filtro é consultado.
+          Na prática isso só acontece antes do aquecimento — a entrada
+          já exige os indicadores prontos (55 candles de EMA lenta) e
+          o histórico guardado acompanha a janela configurada
+          (``min_history`` na construção dos indicadores), então a
+          janela pedida na tela sempre está cheia quando o filtro é
+          consultado.
         - Multiplicador ou janela zerados desligam o filtro (é o jeito
           de desligar sem apagar a configuração).
         """

@@ -453,6 +453,7 @@ class Indicators:
         macd_signal: int = 0,
         donchian_period: int = 0,
         volume_ma_period: int = 0,
+        min_history: int = 0,
     ):
         self.ema_fast = EMA(ema_fast_period) if ema_fast_period > 0 else None
         self.ema_slow = EMA(ema_slow_period) if ema_slow_period > 0 else None
@@ -493,7 +494,15 @@ class Indicators:
             periods.append(self.donchian.period)
         if self.volume_ma is not None:
             periods.append(self.volume_ma.period)
-        self.candles: deque = deque(maxlen=max(periods, default=20) + 20)
+        # Histórico guardado: o bastante para o maior indicador (piso
+        # de sempre) OU para o ``min_history`` pedido por quem usa os
+        # candles — por exemplo, o filtro de volume da trend_trail
+        # precisa da janela configurada + o candle atual. Sem isso, uma
+        # janela maior que o histórico travava o filtro para sempre
+        # (correção do achado Codex P2 no PR #18).
+        self.candles: deque = deque(
+            maxlen=max(max(periods, default=20) + 20, min_history)
+        )
 
     def update(self, candle: Candle) -> dict:
         """Atualiza todos os indicadores configurados com novo candle."""
