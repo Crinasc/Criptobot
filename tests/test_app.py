@@ -125,7 +125,7 @@ class AppTests(unittest.TestCase):
                 avg_entry_price=50000.0,
                 current_price=51000.0,
                 stop_price=49000.0,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
                 status="open",
                 opened_at=now,
                 fees_paid=0.05,
@@ -141,7 +141,7 @@ class AppTests(unittest.TestCase):
                 fee=0.05,
                 is_entry=True,
                 executed_at=now,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
             )
         )
 
@@ -154,7 +154,7 @@ class AppTests(unittest.TestCase):
 
         body = " ".join(item.value for item in app.markdown)
         self.assertIn("Posições abertas", body)
-        self.assertIn("ema_flow", body)
+        self.assertIn("trend_trail", body)
         self.assertTrue(
             any("entrada 50.000,00" in item.value for item in app.caption)
         )
@@ -221,7 +221,7 @@ class AppTests(unittest.TestCase):
                 avg_entry_price=50000.0,
                 current_price=51000.0,
                 stop_price=49000.0,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
                 status="open",
                 opened_at=now,
                 realized_pnl=90.0,
@@ -239,7 +239,7 @@ class AppTests(unittest.TestCase):
                 total_cost=10.0,
                 is_entry=True,
                 executed_at=now,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
             )
         )
         self.db.create_trade(
@@ -253,7 +253,7 @@ class AppTests(unittest.TestCase):
                 total_cost=5.0,
                 is_entry=False,
                 executed_at=now,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
             )
         )
 

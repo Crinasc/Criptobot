@@ -399,17 +399,17 @@ class MotorOrchestrationTests(unittest.TestCase):
     def test_process_candle_executes_strategy_decision(self):
         # Robô desligado no warm-up: a estratégia aquece sem entrar.
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=False))
-        self.db.toggle_strategy("ema_flow", True)
+        self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        strategy = self.engine.strategies["ema_flow"]
+        strategy = self.engine.strategies["trend_trail"]
         self.assertTrue(strategy.indicators.is_ready())
-        self.assertIsNone(self.db.get_open_position("ema_flow"))
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
 
         # Liga o robô e alimenta um candle novo de alta com volume.
         self.db.save_settings(replace(self.db.load_settings(), bot_enabled=True))
         self.engine.reload_strategies()
         self.assertTrue(strategy.entries_enabled)
-        last_ts = self.engine._strategy_last_ts["ema_flow"]
+        last_ts = self.engine._strategy_last_ts["trend_trail"]
         close = 50000.0 + 160 * 5 + 5
         self.engine._process_candle(
             Candle(
@@ -422,17 +422,17 @@ class MotorOrchestrationTests(unittest.TestCase):
             )
         )
 
-        position = self.db.get_open_position("ema_flow")
+        position = self.db.get_open_position("trend_trail")
         self.assertIsNotNone(position)
         self.assertEqual(position.side, "long")
         self.assertIsNotNone(strategy.position)
 
     def test_execute_signal_ignores_none(self):
-        self.db.toggle_strategy("ema_flow", True)
+        self.db.toggle_strategy("trend_trail", True)
         self.engine.reload_strategies()
-        strategy = self.engine.strategies["ema_flow"]
+        strategy = self.engine.strategies["trend_trail"]
         self.engine._execute_signal(strategy, Signal(SignalType.NONE, 50000.0))
-        self.assertIsNone(self.db.get_open_position("ema_flow"))
+        self.assertIsNone(self.db.get_open_position("trend_trail"))
 
 
 if __name__ == "__main__":

@@ -57,14 +57,14 @@ class FilteredReadsTests(unittest.TestCase):
     def test_get_open_positions_returns_only_open(self):
         open_pos = _open_position(self.db, "trend_trail")
         closed = _close_position(
-            self.db, _open_position(self.db, "ema_flow")
+            self.db, _open_position(self.db, "binance")
         )
         self.assertEqual([p.id for p in self.db.get_open_positions()], [open_pos.id])
         self.assertEqual(
             [p.id for p in self.db.get_open_positions("trend_trail")],
             [open_pos.id],
         )
-        self.assertEqual(self.db.get_open_positions("ema_flow"), [])
+        self.assertEqual(self.db.get_open_positions("binance"), [])
         self.assertEqual(len(self.db.get_all_positions()), 2)
         self.assertEqual(closed.status, "closed")
 

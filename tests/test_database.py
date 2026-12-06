@@ -20,6 +20,49 @@ class DatabaseTests(unittest.TestCase):
         self.database.initialize()
         self.assertEqual(self.database.load_settings(), Settings())
 
+    def test_new_database_seeds_only_trend_trail(self):
+        # Lote 9 — Decisão 3: banco novo só nasce com a trend_trail.
+        strategy_ids = [config.id for config in self.database.load_strategies()]
+        self.assertEqual(strategy_ids, ["trend_trail"])
+
+    def test_legacy_enabled_strategy_falls_back_to_trend_trail(self):
+        # Banco antigo com uma estratégia removida ATIVA: ao carregar o
+        # banco, a trend_trail assume no lugar dela e a antiga fica
+        # desativada — sem apagar a linha (histórico preservado) e sem
+        # quebrar o app. Id desconhecido continua sem código.
+        from cryptobot_lab.core.strategy import (
+            TrendTrailStrategy,
+            build_strategy,
+        )
+
+        with self.database.connection() as connection:
+            connection.execute(
+                """INSERT INTO strategies
+                   (id, name, enabled, symbol, timeframe, parameters, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "estrategia_antiga",
+                    "Estratégia antiga",
+                    1,
+                    "BTCUSDT",
+                    "5m",
+                    "{}",
+                    "2026-12-01T00:00:00+00:00",
+                    "2026-12-01T00:00:00+00:00",
+                ),
+            )
+        self.database.initialize()
+
+        self.assertTrue(self.database.get_strategy("trend_trail").enabled)
+        self.assertFalse(self.database.get_strategy("estrategia_antiga").enabled)
+        strategy_ids = [config.id for config in self.database.load_strategies()]
+        self.assertIn("estrategia_antiga", strategy_ids)
+
+        fallback = build_strategy("trend_trail", self.database, None)
+        self.assertIsInstance(fallback, TrendTrailStrategy)
+        self.assertEqual(fallback.strategy_id, "trend_trail")
+        self.assertIsNone(build_strategy("estrategia_antiga", self.database, None))
+
     def test_migrates_legacy_database_schema(self):
         legacy_path = Path(self.temporary.name) / "legacy.sqlite3"
         conn = sqlite3.connect(legacy_path)
@@ -200,7 +243,7 @@ class DatabaseTests(unittest.TestCase):
                 avg_entry_price=50000.0,
                 current_price=50000.0,
                 stop_price=49000.0,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
             )
         )
 
@@ -220,7 +263,7 @@ class DatabaseTests(unittest.TestCase):
                 avg_entry_price=50000.0,
                 current_price=50000.0,
                 stop_price=49000.0,
-                strategy_id="ema_flow",
+                strategy_id="trend_trail",
             )
         )
         self.database.set_bot_enabled(False)
