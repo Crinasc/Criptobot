@@ -13,11 +13,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptobot_lab.background_engine import BackgroundEngine
-from cryptobot_lab.daily_loss import daily_loss_status
-from cryptobot_lab.database import Database, Position, Settings
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.transaction_view import (
+from cryptobot_lab.core.background_engine import BackgroundEngine
+from cryptobot_lab.core.daily_loss import daily_loss_status
+from cryptobot_lab.data.database import Database, Position, Settings
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.data.transaction_view import (
     DashboardCache,
     load_transaction_rows,
     realized_pnl_series,
@@ -283,7 +283,7 @@ class KlineSchedulingTests(unittest.TestCase):
         def fake_time():
             return state["now_ms"] / 1000.0
 
-        with patch("cryptobot_lab.background_engine.time.time", fake_time):
+        with patch("cryptobot_lab.core.background_engine.time.time", fake_time):
             for _ in range(180):  # 30 min em ciclos de 10 s
                 self.engine._check_and_process_candle()
                 state["now_ms"] += 10_000
@@ -377,7 +377,7 @@ class CostCalculatorCacheTests(unittest.TestCase):
     def test_commission_cached_book_fetched_fresh(self):
         self._validate_demo_account()
         with patch(
-            "cryptobot_lab.futures_client.BinanceFuturesClient",
+            "cryptobot_lab.exchange.futures_client.BinanceFuturesClient",
             return_value=self.cost_client,
         ):
             first = self.engine._cost_calculator_for_symbol("BTCUSDT")
@@ -391,7 +391,7 @@ class CostCalculatorCacheTests(unittest.TestCase):
     def test_book_failure_falls_back_to_last_calculator(self):
         self._validate_demo_account()
         with patch(
-            "cryptobot_lab.futures_client.BinanceFuturesClient",
+            "cryptobot_lab.exchange.futures_client.BinanceFuturesClient",
             return_value=self.cost_client,
         ):
             first = self.engine._cost_calculator_for_symbol("BTCUSDT")
@@ -404,7 +404,7 @@ class CostCalculatorCacheTests(unittest.TestCase):
         self._validate_demo_account()
         self.cost_client.fail_commission = True
         with patch(
-            "cryptobot_lab.futures_client.BinanceFuturesClient",
+            "cryptobot_lab.exchange.futures_client.BinanceFuturesClient",
             return_value=self.cost_client,
         ):
             self.assertIsNone(self.engine._cost_calculator_for_symbol("BTCUSDT"))

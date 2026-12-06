@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptobot_lab import auto_sync
-from cryptobot_lab.database import Database, Settings
+from cryptobot_lab.exchange import auto_sync
+from cryptobot_lab.data.database import Database, Settings
 
 
 def _validated_settings() -> Settings:

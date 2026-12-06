@@ -7,9 +7,9 @@ from unittest.mock import MagicMock
 
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.futures_client import BinanceFuturesClient, clear_filters_cache
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient, clear_filters_cache
 
 try:
     from tests.conftest import FakeFuturesClient
@@ -440,7 +440,7 @@ class FuturesRetryTests(unittest.TestCase):
         # Preenche o cache com um dado velho (mais de 1h) e confirma refetch.
         import time as _time
 
-        import cryptobot_lab.futures_client as futures_module
+        import cryptobot_lab.exchange.futures_client as futures_module
 
         futures_module._filters_cache["BTCUSDT"] = (
             _time.monotonic() - 3601,

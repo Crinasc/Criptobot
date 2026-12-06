@@ -2,11 +2,32 @@
 
 App local Streamlit + motor de trading. Código e respostas ao usuário em português. Não há linter, typecheck nem pytest configurados: a suíte é `unittest`.
 
-## Estado atual (pós-PRs #2 e #3, main `6e0849ef`)
+## Estado atual (pós-PRs #1 a #8, main `6cfd1f4f`)
 
 - O projeto é **só Futures (USD-M)**: todo o código Spot foi removido (PR #2). Não existe mais produto Spot, tela Spot nem cliente Spot.
 - Os 5 achados críticos da auditoria foram corrigidos (PR #3): expiração da direção do 15m após 30 min (2 candles) sem candle novo (NF5); trava contra dois motores na mesma base (`engine.lock`) + índice único de posição aberta (B4.5/C10); stop com `clientAlgoId` único e reconciliação de stops órfãos (N1/S2.3); retry com espera para erros 429/-1003/timeout da Binance, até 3 tentativas (B4.1/I10); posição importada sem stop bloqueia novas entradas no símbolo, sem criar stop automático (S2.6).
-- Limite de perda do dia (`cryptobot_lab/daily_loss.py`): limite = maior entre 2% do patrimônio total e 50% do lucro já feito no dia (UTC); quando bate, sem novas entradas no dia, posições abertas seguem protegidas pelo stop.
+- Limpeza concluída em lotes (PRs #4 a #8): docs corrigidos e `kilo.json` removido (PR #4); código morto apagado (PR #5); chaves Testnet Spot mortas removidas (PR #6); duplicados unificados (PR #7); desempenho do dashboard e do motor (PR #8). Suíte: **237 testes passando**.
+- Limite de perda do dia (`cryptobot_lab/core/daily_loss.py`): limite = maior entre 2% do patrimônio total e 50% do lucro já feito no dia (UTC); quando bate, sem novas entradas no dia, posições abertas seguem protegidas pelo stop.
+
+## Árvore de pastas (Lote 6)
+
+Cada pasta tem um trabalho só; só o endereço do arquivo mudou, nenhuma função mudou de comportamento:
+
+```text
+cryptobot_lab/
+├── __init__.py        # não reexporta nomes
+├── paths.py           # diretório de dados (CRYPTOBOT_DATA_DIR)
+├── logging_setup.py   # configuração de logs
+├── app_restart.py     # reinício da aplicação
+├── core/              # o robô em si: engine, daily_loss, strategy, indicators, background_engine
+├── exchange/          # fala com a Binance: futures_client, history_sync, auto_sync
+├── data/              # guarda no banco: database, account_analytics, transaction_view
+├── simulation/        # dinheiro de mentira: cost_calculator (a carteira simulada ainda vive dentro de core/engine.py — extrair é trabalho de outro lote)
+├── ui/                # interface: theme, engine_manager, pages/ (dashboard, strategies, transactions, history, settings)
+└── backtest/          # só __init__.py por enquanto; runner.py e report.py chegam num lote posterior
+```
+
+O `engine.lock` e o banco continuam ao lado do banco, via `data_directory()` — não dependem da pasta do código.
 
 ## Comandos
 
@@ -18,7 +39,7 @@ Use o interpretador do venv, não o `python` global:
 & '.\.venv\Scripts\python.exe' .\start.py
 ```
 
-`start.py` sobe `app.py` em `http://127.0.0.1:8501` com `--server.fileWatcherType=none`. Alteração de código **não recarrega**; é preciso encerrar o processo e subir de novo. Não rode `python -m cryptobot_lab.background_engine` junto com `start.py` na mesma base: os dois operam as mesmas estratégias.
+`start.py` sobe `app.py` em `http://127.0.0.1:8501` com `--server.fileWatcherType=none`. Alteração de código **não recarrega**; é preciso encerrar o processo e subir de novo. Não rode `python -m cryptobot_lab.core.background_engine` junto com `start.py` na mesma base: os dois operam as mesmas estratégias.
 
 ## Dados e testes
 

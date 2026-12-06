@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from cryptobot_lab import auto_sync, history_sync
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.futures_client import BinanceFuturesClient
+from cryptobot_lab.exchange import auto_sync, history_sync
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
 
 class SpotRemovedTests(unittest.TestCase):

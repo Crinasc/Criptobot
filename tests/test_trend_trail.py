@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptobot_lab.database import Database
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.indicators import Candle
-from cryptobot_lab.strategy import SignalType, TrendTrailStrategy
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.core.indicators import Candle
+from cryptobot_lab.core.strategy import SignalType, TrendTrailStrategy
 
 
 BASE_TS = 1_700_000_000_000

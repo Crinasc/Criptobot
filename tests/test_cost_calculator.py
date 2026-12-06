@@ -3,14 +3,14 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from cryptobot_lab.futures_client import BinanceFuturesClient
-from cryptobot_lab.cost_calculator import (
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
+from cryptobot_lab.simulation.cost_calculator import (
     CommissionInfo,
     BookTickerInfo,
     DepthInfo,
     CostCalculator,
 )
-from cryptobot_lab.database import Settings
+from cryptobot_lab.data.database import Settings
 
 
 class CostCalculatorTests(unittest.TestCase):

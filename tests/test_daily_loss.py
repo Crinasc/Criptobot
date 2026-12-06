@@ -12,15 +12,15 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from cryptobot_lab.daily_loss import (
+from cryptobot_lab.core.daily_loss import (
     daily_limit_hit,
     daily_loss_limit,
     daily_loss_so_far,
     daily_loss_status,
     realized_pnl_today_utc,
 )
-from cryptobot_lab.database import Database, Position, Settings, Trade
-from cryptobot_lab.engine import ExecutionEngine
+from cryptobot_lab.data.database import Database, Position, Settings, Trade
+from cryptobot_lab.core.engine import ExecutionEngine
 
 try:
     from tests.conftest import FakeFuturesClient

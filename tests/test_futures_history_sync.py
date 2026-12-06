@@ -9,10 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptobot_lab import auto_sync
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.futures_client import BinanceFuturesClient
-from cryptobot_lab.history_sync import (
+from cryptobot_lab.exchange import auto_sync
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
+from cryptobot_lab.exchange.history_sync import (
     _candidate_symbols,
     _to_futures_trade,
     sync_binance_history,

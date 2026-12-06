@@ -17,15 +17,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptobot_lab.cost_calculator import (
+from cryptobot_lab.simulation.cost_calculator import (
     BookTickerInfo,
     CommissionInfo,
     CostCalculator,
     DepthInfo,
 )
-from cryptobot_lab.database import Database, Position, Trade
-from cryptobot_lab.engine import ExecutionEngine, SimulatedWalletManager
-from cryptobot_lab.futures_client import BinanceFuturesClient
+from cryptobot_lab.data.database import Database, Position, Trade
+from cryptobot_lab.core.engine import ExecutionEngine, SimulatedWalletManager
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
 SYMBOL = "BTCUSDT"
 STRATEGY = "test_strategy"
@@ -321,7 +321,7 @@ class WalletAccountingTests(unittest.TestCase):
 
     def test_release_margin_warns_when_releasing_more_than_invested(self):
         """NF19: devolver mais margem que o investido registra warning."""
-        with self.assertLogs("cryptobot_lab.engine", level="WARNING") as logs:
+        with self.assertLogs("cryptobot_lab.core.engine", level="WARNING") as logs:
             wallet = self.wallet_manager.release_margin(5000.0, 0.0)
         self.assertTrue(
             any("excede o investido" in line for line in logs.output),
