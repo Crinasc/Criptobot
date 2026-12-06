@@ -12,9 +12,9 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.futures_client import BinanceFuturesClient
-from cryptobot_lab.history_sync import sync_binance_history, validated_accounts
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
+from cryptobot_lab.exchange.history_sync import sync_binance_history, validated_accounts
 
 # Intervalos de atualização automática. Saldo curto para a tela acompanhar a conta.
 HISTORY_TTL_SECONDS = 120

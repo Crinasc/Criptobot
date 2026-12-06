@@ -19,8 +19,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from cryptobot_lab.database import Database, Trade
-from cryptobot_lab.futures_client import BinanceFuturesClient
+from cryptobot_lab.data.database import Database, Trade
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
 # Pares consultados mesmo quando o ativo não está mais na carteira,
 # para recuperar ordens antigas que já foram fechadas.

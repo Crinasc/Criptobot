@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
-from cryptobot_lab.database import Database
+from cryptobot_lab.data.database import Database
 
 DEFAULT_DAILY_LOSS_PCT = 2.0
 DEFAULT_DAILY_LOSS_PROFIT_SHARE_PCT = 50.0

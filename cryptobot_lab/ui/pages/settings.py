@@ -7,10 +7,10 @@ from datetime import datetime
 import streamlit as st
 
 from cryptobot_lab.app_restart import request_restart
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.engine_manager import restart_engine, running_engine
-from cryptobot_lab.futures_client import BinanceFuturesClient
-from cryptobot_lab.theme import kv_card, page_title, section_header, theme_options_block
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.ui.engine_manager import restart_engine, running_engine
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
+from cryptobot_lab.ui.theme import kv_card, page_title, section_header, theme_options_block
 
 
 def _show_connection_error_hints(result: dict) -> None:

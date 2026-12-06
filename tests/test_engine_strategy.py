@@ -4,11 +4,11 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
-from cryptobot_lab.database import Database, Settings, Position, Trade, SimulatedWallet
-from cryptobot_lab.indicators import ADX, Indicators, Candle, EMA, ATR
-from cryptobot_lab.engine import ExecutionEngine, SimulatedWalletManager, ExecutionResult
-from cryptobot_lab.strategy import EmaFlowStrategy, SupertrendSarStrategy, DonchianTurtleStrategy, Signal, SignalType
-from cryptobot_lab.cost_calculator import CostCalculator, CommissionInfo, BookTickerInfo, DepthInfo
+from cryptobot_lab.data.database import Database, Settings, Position, Trade, SimulatedWallet
+from cryptobot_lab.core.indicators import ADX, Indicators, Candle, EMA, ATR
+from cryptobot_lab.core.engine import ExecutionEngine, SimulatedWalletManager, ExecutionResult
+from cryptobot_lab.core.strategy import EmaFlowStrategy, SupertrendSarStrategy, DonchianTurtleStrategy, Signal, SignalType
+from cryptobot_lab.simulation.cost_calculator import CostCalculator, CommissionInfo, BookTickerInfo, DepthInfo
 
 
 class IndicatorsTests(unittest.TestCase):
@@ -354,7 +354,7 @@ class StrategyTests(unittest.TestCase):
         # Aumenta capital
         wallet = self.db.load_wallet()
         if wallet.initial_capital < 100000:
-            from cryptobot_lab.engine import SimulatedWalletManager
+            from cryptobot_lab.core.engine import SimulatedWalletManager
             SimulatedWalletManager(self.db).set_initial_capital(100000.0)
         
         # Pré-carrega candles para inicializar indicadores (ema_fast=9, ema_slow=21)

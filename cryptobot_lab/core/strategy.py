@@ -13,9 +13,9 @@ from decimal import Decimal
 from enum import Enum
 from typing import Optional
 
-from cryptobot_lab.database import Database, Position
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.indicators import Candle, Indicators
+from cryptobot_lab.data.database import Database, Position
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.core.indicators import Candle, Indicators
 
 logger = logging.getLogger(__name__)
 

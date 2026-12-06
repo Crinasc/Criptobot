@@ -4,12 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
-from cryptobot_lab.daily_loss import daily_loss_status
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.engine import remaining_entry_cost
-from cryptobot_lab.auto_sync import cache_age_seconds, preferred_snapshot, validated_accounts
-from cryptobot_lab.engine_manager import running_engine
-from cryptobot_lab.theme import (
+from cryptobot_lab.core.daily_loss import daily_loss_status
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.core.engine import remaining_entry_cost
+from cryptobot_lab.exchange.auto_sync import cache_age_seconds, preferred_snapshot, validated_accounts
+from cryptobot_lab.ui.engine_manager import running_engine
+from cryptobot_lab.ui.theme import (
     chart_container,
     empty_state,
     metrics_row,
@@ -17,7 +17,7 @@ from cryptobot_lab.theme import (
     section_header,
     transactions_card,
 )
-from cryptobot_lab.transaction_view import (
+from cryptobot_lab.data.transaction_view import (
     DashboardCache,
     load_transaction_rows,
     realized_pnl_series,

@@ -3,13 +3,13 @@
 import unittest
 from datetime import datetime, timezone
 
-from cryptobot_lab.account_analytics import (
+from cryptobot_lab.data.account_analytics import (
     holdings_from_snapshot,
     prices_from_snapshot,
     realized_series,
     summarize,
 )
-from cryptobot_lab.database import Trade
+from cryptobot_lab.data.database import Trade
 
 
 def _trade(

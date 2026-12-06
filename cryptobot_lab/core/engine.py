@@ -7,9 +7,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
-from cryptobot_lab.cost_calculator import CostCalculator, CostBreakdown
-from cryptobot_lab.daily_loss import daily_loss_status
-from cryptobot_lab.database import Database, Position, Trade, SimulatedWallet as DBWallet
+from cryptobot_lab.simulation.cost_calculator import CostCalculator, CostBreakdown
+from cryptobot_lab.core.daily_loss import daily_loss_status
+from cryptobot_lab.data.database import Database, Position, Trade, SimulatedWallet as DBWallet
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,7 @@ class SimulatedWalletManager:
 
     def __init__(self, database: Database):
         self.db = database
-        self.logger = logging.getLogger("cryptobot_lab.engine")
+        self.logger = logging.getLogger("cryptobot_lab.core.engine")
 
     def get_wallet(self) -> DBWallet:
         return self.db.load_wallet()
@@ -166,7 +166,7 @@ class ExecutionEngine:
         self.wallet_manager = SimulatedWalletManager(database)
         self.cost_calculator_factory = cost_calculator_factory
         self.futures_client_factory = futures_client_factory
-        self.logger = logging.getLogger("cryptobot_lab.engine")
+        self.logger = logging.getLogger("cryptobot_lab.core.engine")
 
     def _daily_loss_block(self, settings) -> ExecutionResult | None:
         """Bloqueio de NOVAS entradas quando o limite de perda do dia bateu.
@@ -279,7 +279,7 @@ class ExecutionEngine:
         """Cria o cliente USD-M Futures (Demo ou Testnet)."""
         if self.futures_client_factory is not None:
             return self.futures_client_factory(settings)
-        from cryptobot_lab.futures_client import BinanceFuturesClient
+        from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
         return BinanceFuturesClient(settings)
 

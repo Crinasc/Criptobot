@@ -16,12 +16,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptobot_lab.background_engine import (
+from cryptobot_lab.core.background_engine import (
     BackgroundEngine,
     EngineAlreadyRunningError,
 )
-from cryptobot_lab.database import Database, Position, Settings
-from cryptobot_lab.indicators import Candle
+from cryptobot_lab.data.database import Database, Position, Settings
+from cryptobot_lab.core.indicators import Candle
 
 
 def _position(strategy_id: str, symbol: str = "BTCUSDT") -> Position:

@@ -4,8 +4,8 @@ from html import escape
 
 import streamlit as st
 
-from cryptobot_lab.database import Database
-from cryptobot_lab.theme import (
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.ui.theme import (
     empty_state,
     feature_grid,
     page_title,

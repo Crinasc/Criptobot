@@ -8,9 +8,9 @@ o motor continue rodando em uma thread de background entre as reexecuções.
 import threading
 from typing import Optional
 
-from cryptobot_lab.background_engine import BackgroundEngine
-from cryptobot_lab.database import Database
-from cryptobot_lab.strategy import supported_strategy_ids
+from cryptobot_lab.core.background_engine import BackgroundEngine
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.core.strategy import supported_strategy_ids
 
 
 _lock = threading.Lock()

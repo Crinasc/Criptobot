@@ -4,10 +4,10 @@ import json
 
 import streamlit as st
 
-from cryptobot_lab.database import Database
-from cryptobot_lab.engine_manager import ensure_engine_running
-from cryptobot_lab.strategy import supported_strategy_ids
-from cryptobot_lab.theme import (
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.ui.engine_manager import ensure_engine_running
+from cryptobot_lab.core.strategy import supported_strategy_ids
+from cryptobot_lab.ui.theme import (
     empty_state,
     feature_grid,
     page_title,

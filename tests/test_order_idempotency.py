@@ -13,9 +13,9 @@ from unittest.mock import MagicMock
 
 from binance.exceptions import BinanceAPIException
 
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.futures_client import BinanceFuturesClient
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
 try:
     from tests.conftest import FakeFuturesClient

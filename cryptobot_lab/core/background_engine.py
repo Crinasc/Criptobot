@@ -16,16 +16,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from cryptobot_lab.database import Database, Position, Settings
-from cryptobot_lab.engine import ExecutionEngine
-from cryptobot_lab.cost_calculator import (
+from cryptobot_lab.data.database import Database, Position, Settings
+from cryptobot_lab.core.engine import ExecutionEngine
+from cryptobot_lab.simulation.cost_calculator import (
     BookTickerInfo,
     CommissionInfo,
     CostCalculator,
     DepthInfo,
 )
-from cryptobot_lab.indicators import Candle
-from cryptobot_lab.strategy import SignalType, StrategyBase, build_strategy
+from cryptobot_lab.core.indicators import Candle
+from cryptobot_lab.core.strategy import SignalType, StrategyBase, build_strategy
 
 try:
     import fcntl
@@ -121,7 +121,7 @@ class BackgroundEngine:
         self.candle_interval = candle_interval_seconds
         self.on_status_change = on_status_change
 
-        self.logger = logging.getLogger("cryptobot_lab.background_engine")
+        self.logger = logging.getLogger("cryptobot_lab.core.background_engine")
 
         # Cliente Binance para dados de mercado (público, não precisa de API key)
         self.market_client = None
@@ -293,7 +293,7 @@ class BackgroundEngine:
             if not validated:
                 return None
 
-            from cryptobot_lab.futures_client import BinanceFuturesClient
+            from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
             cached = self._cost_cache.get(symbol) or {}
             cached_calculator = cached.get("calculator")
@@ -1057,7 +1057,7 @@ def run_background_engine(db_path: str, poll_interval: int = 10):
     """
     Função principal para rodar o engine como processo standalone.
 
-    Uso: python -m cryptobot_lab.background_engine
+    Uso: python -m cryptobot_lab.core.background_engine
     """
     from pathlib import Path
 

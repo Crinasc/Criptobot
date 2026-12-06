@@ -24,7 +24,7 @@ na ordem de mercado: a única asserção com essa data
 
 from datetime import datetime, timezone
 
-from cryptobot_lab.futures_client import BinanceFuturesClient
+from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
 
 
 class FakeFuturesClient:

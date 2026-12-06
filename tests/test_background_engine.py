@@ -7,9 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from cryptobot_lab.background_engine import BackgroundEngine, run_background_engine
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.indicators import Candle
+from cryptobot_lab.core.background_engine import BackgroundEngine, run_background_engine
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.core.indicators import Candle
 
 
 class FakeMarketClient:
@@ -106,7 +106,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
             binance_last_checked_at="2026-12-05 12:00:00",
         )
         self.db.save_settings(settings)
-        with patch("cryptobot_lab.futures_client.BinanceFuturesClient") as client_factory:
+        with patch("cryptobot_lab.exchange.futures_client.BinanceFuturesClient") as client_factory:
             client = client_factory.return_value
             client.is_configured.return_value = True
             client.get_account_commission.return_value = {
@@ -293,7 +293,7 @@ class RunBackgroundEngineKeyGateTests(unittest.TestCase):
 
     def _run_with_fake_engine(self):
         with patch(
-            "cryptobot_lab.background_engine.BackgroundEngine",
+            "cryptobot_lab.core.background_engine.BackgroundEngine",
             _FakeStandaloneEngine,
         ):
             run_background_engine(str(self.db_path))

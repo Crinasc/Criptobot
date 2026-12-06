@@ -12,7 +12,7 @@ from typing import Any, Callable
 from binance.client import Client
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 
-from cryptobot_lab.database import Settings
+from cryptobot_lab.data.database import Settings
 
 
 # A Binance aceita no máximo 60000 ms para tolerar oscilações do relógio local.

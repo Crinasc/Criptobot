@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptobot_lab.database import Database, Position, Settings
+from cryptobot_lab.data.database import Database, Position, Settings
 from cryptobot_lab.logging_setup import configure_logging
 
 

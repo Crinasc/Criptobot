@@ -15,8 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cryptobot_lab.database import Database, Settings
-from cryptobot_lab.engine import ExecutionEngine
+from cryptobot_lab.data.database import Database, Settings
+from cryptobot_lab.core.engine import ExecutionEngine
 
 try:
     from tests.conftest import FakeFuturesClient

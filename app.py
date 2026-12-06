@@ -6,13 +6,13 @@ from datetime import datetime
 
 import streamlit as st
 
-from cryptobot_lab.database import Database
-from cryptobot_lab.auto_sync import start_auto_sync
-from cryptobot_lab.engine_manager import ensure_engine_running
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.exchange.auto_sync import start_auto_sync
+from cryptobot_lab.ui.engine_manager import ensure_engine_running
 from cryptobot_lab.logging_setup import configure_logging
-from cryptobot_lab.pages import dashboard, history, settings, strategies, transactions
+from cryptobot_lab.ui.pages import dashboard, history, settings, strategies, transactions
 from cryptobot_lab.paths import data_directory
-from cryptobot_lab.theme import apply_theme, footer, header_bar, sidebar
+from cryptobot_lab.ui.theme import apply_theme, footer, header_bar, sidebar
 
 
 PAGE_LABELS = {

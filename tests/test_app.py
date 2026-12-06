@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
-from cryptobot_lab.database import Database, Position, Settings, Trade
+from cryptobot_lab.data.database import Database, Position, Settings, Trade
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +18,7 @@ from pathlib import Path
 import logging
 import os
 
-from cryptobot_lab.database import Database
+from cryptobot_lab.data.database import Database
 
 base = Path(os.environ["CRYPTOBOT_DATA_DIR"])
 db = Database(base / "cryptobot.sqlite3")
@@ -37,7 +37,7 @@ class AppTests(unittest.TestCase):
         self.db.initialize()
 
     def tearDown(self):
-        from cryptobot_lab.auto_sync import stop_auto_sync
+        from cryptobot_lab.exchange.auto_sync import stop_auto_sync
 
         stop_auto_sync(self.db)
         logger = logging.getLogger("cryptobot_lab")
@@ -146,7 +146,7 @@ class AppTests(unittest.TestCase):
         )
 
         app = self._run_page(
-            "from cryptobot_lab.pages.dashboard import dashboard\n"
+            "from cryptobot_lab.ui.pages.dashboard import dashboard\n"
             "dashboard(db.load_settings(), db)\n"
         )
         self.assertFalse(app.exception)
@@ -199,7 +199,7 @@ class AppTests(unittest.TestCase):
         )
 
         app = self._run_page(
-            "from cryptobot_lab.pages.transactions import transactions\n"
+            "from cryptobot_lab.ui.pages.transactions import transactions\n"
             "transactions(db)\n"
         )
         self.assertFalse(app.exception)
@@ -257,7 +257,7 @@ class AppTests(unittest.TestCase):
             )
         )
 
-        from cryptobot_lab.transaction_view import load_transaction_rows
+        from cryptobot_lab.data.transaction_view import load_transaction_rows
 
         rows = load_transaction_rows(self.db)
         buy_row = next(row for row in rows if row["side"] == "buy")
@@ -267,7 +267,7 @@ class AppTests(unittest.TestCase):
         self.assertAlmostEqual(sell_row["pnl"], 90.0)
 
     @patch(
-        "cryptobot_lab.pages.settings.BinanceFuturesClient.test_connection",
+        "cryptobot_lab.ui.pages.settings.BinanceFuturesClient.test_connection",
         return_value={
             "success": True,
             "can_trade": True,
@@ -276,7 +276,7 @@ class AppTests(unittest.TestCase):
     )
     def test_save_and_test_shows_connected(self, _mock_test):
         app = self._run_page(
-            "from cryptobot_lab.pages.settings import settings\n"
+            "from cryptobot_lab.ui.pages.settings import settings\n"
             "settings(db, db.load_settings(), logging.getLogger('test'))\n"
         )
         app.text_input[0].set_value("k" * 30)
@@ -291,7 +291,7 @@ class AppTests(unittest.TestCase):
         self.assertTrue(saved.binance_connected)
 
     @patch(
-        "cryptobot_lab.pages.settings.BinanceFuturesClient.test_connection",
+        "cryptobot_lab.ui.pages.settings.BinanceFuturesClient.test_connection",
         return_value={
             "success": False,
             "message": "Erro da Binance: Invalid API-key",
@@ -300,7 +300,7 @@ class AppTests(unittest.TestCase):
     )
     def test_failed_connection_shows_error(self, _mock_test):
         app = self._run_page(
-            "from cryptobot_lab.pages.settings import settings\n"
+            "from cryptobot_lab.ui.pages.settings import settings\n"
             "settings(db, db.load_settings(), logging.getLogger('test'))\n"
         )
         app.text_input[0].set_value("k" * 30)
@@ -313,7 +313,7 @@ class AppTests(unittest.TestCase):
 
     def test_invalid_keys_show_error_without_saving(self):
         app = self._run_page(
-            "from cryptobot_lab.pages.settings import settings\n"
+            "from cryptobot_lab.ui.pages.settings import settings\n"
             "settings(db, db.load_settings(), logging.getLogger('test'))\n"
         )
         app.text_input[0].set_value("curta")

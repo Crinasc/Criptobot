@@ -2,15 +2,15 @@
 
 from datetime import datetime, timedelta, timezone
 
-from cryptobot_lab.account_analytics import (
+from cryptobot_lab.data.account_analytics import (
     holdings_from_snapshot,
     prices_from_snapshot,
     realized_pnl_map,
     unrealized_pnl_map,
 )
-from cryptobot_lab.auto_sync import preferred_snapshot
-from cryptobot_lab.database import Database
-from cryptobot_lab.engine import remaining_entry_cost
+from cryptobot_lab.exchange.auto_sync import preferred_snapshot
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.core.engine import remaining_entry_cost
 
 
 def format_pair(symbol: str) -> str:
@@ -149,7 +149,7 @@ def load_transaction_rows(
             snapshots[str(snapshot.get("environment", ""))] = snapshot
         # Carrega snapshots em cache para cobrir os dois ambientes.
         try:
-            from cryptobot_lab.auto_sync import load_sync_cache
+            from cryptobot_lab.exchange.auto_sync import load_sync_cache
             for env_name, snap in (load_sync_cache(database).get("binance_futures_snapshots") or {}).items():
                 if isinstance(snap, dict):
                     snapshots[str(env_name)] = snap

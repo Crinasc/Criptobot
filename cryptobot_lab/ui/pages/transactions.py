@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
-from cryptobot_lab.auto_sync import (
+from cryptobot_lab.exchange.auto_sync import (
     FUTURES_ACCOUNTS_STAMP_KEY,
     HISTORY_STAMP_KEY,
     cache_age_seconds,
@@ -13,14 +13,14 @@ from cryptobot_lab.auto_sync import (
     request_sync,
     validated_accounts,
 )
-from cryptobot_lab.database import Database
-from cryptobot_lab.theme import (
+from cryptobot_lab.data.database import Database
+from cryptobot_lab.ui.theme import (
     empty_state,
     page_title,
     transaction_table,
     transactions_section_header,
 )
-from cryptobot_lab.transaction_view import load_transaction_rows
+from cryptobot_lab.data.transaction_view import load_transaction_rows
 
 
 def _account_labels(environments: list[str]) -> list[str]:
