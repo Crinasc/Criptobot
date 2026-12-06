@@ -93,9 +93,11 @@ class CloseTrendTrailTests(unittest.TestCase):
         values = self.strategy.indicators.get_values()
         if direction == "up":
             close = values["donchian_upper"] + 5.0
-            return _candle(timestamp, close, step=8.0)
+            # Lote 11: o rompimento precisa de volume acima de 1,5x a
+            # média dos 20 anteriores (base 100) para entrar.
+            return _candle(timestamp, close, step=8.0, volume=200.0)
         close = values["donchian_lower"] - 5.0
-        return _candle(timestamp, close, step=8.0, bearish=True)
+        return _candle(timestamp, close, step=8.0, bearish=True, volume=200.0)
 
     def _open_long(self):
         """Aquece em alta, abre long no rompimento; devolve a posição."""

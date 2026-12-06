@@ -215,3 +215,84 @@ def strategies(database: Database) -> None:
                             "próximas entradas."
                         )
                         st.rerun()
+                # Lote 11 — filtro de volume: o rompimento só vale com
+                # volume alto. Os dois valores ficam guardados nos
+                # parâmetros da estratégia e podem ser mudados aqui, sem
+                # mexer em código. Salvar reinicia o motor, então os
+                # valores novos já valem para as próximas entradas (a
+                # posição aberta não muda). Zero no multiplicador desliga
+                # o filtro.
+                with st.expander("Filtro de volume no rompimento"):
+                    st.caption(
+                        "O robô só entra no rompimento quando o volume do "
+                        "candle passa de um múltiplo da média dos últimos "
+                        "candles: rompimento com volume alto é mais gente "
+                        "entrando junto na mesma direção, e o movimento "
+                        "tem mais chance de continuar. Com volume baixo, "
+                        "o robô fica de fora e espera o próximo sinal. O "
+                        "filtro só vale para a entrada por rompimento — "
+                        "não vale para a reversão depois do stop, nem "
+                        "para fechar (CLOSE), nem para o trailing, o stop "
+                        "e a pausa."
+                    )
+                    try:
+                        current_multiplier = float(
+                            parameters.get("volume_multiplier", 1.5)
+                        )
+                    except (TypeError, ValueError):
+                        current_multiplier = 1.5
+                    try:
+                        current_window = int(parameters.get("volume_window", 20))
+                    except (TypeError, ValueError):
+                        current_window = 20
+                    new_multiplier = st.number_input(
+                        "Volume mínimo (múltiplo da média)",
+                        min_value=0.0,
+                        max_value=5.0,
+                        value=current_multiplier,
+                        step=0.1,
+                        key=f"volume_multiplier_{strategy.id}",
+                        help="1,5 significa: o volume do candle do rompimento tem que ser maior que 1,5x a média dos últimos candles. Zero desliga o filtro.",
+                    )
+                    new_window = st.number_input(
+                        "Média dos últimos quantos candles",
+                        min_value=0,
+                        max_value=100,
+                        value=current_window,
+                        step=1,
+                        key=f"volume_window_{strategy.id}",
+                        help="Quantos candles anteriores entram na média do volume. Zero desliga o filtro.",
+                    )
+                    if st.button("Salvar filtro de volume", key=f"save_volume_{strategy.id}"):
+                        new_parameters = dict(parameters)
+                        new_parameters["volume_multiplier"] = float(new_multiplier)
+                        new_parameters["volume_window"] = int(new_window)
+                        database.save_strategy(
+                            StrategyConfig(
+                                id=strategy.id,
+                                name=strategy.name,
+                                enabled=strategy.enabled,
+                                symbol=strategy.symbol,
+                                timeframe=strategy.timeframe,
+                                parameters=json.dumps(new_parameters),
+                                created_at=strategy.created_at,
+                                updated_at=strategy.updated_at,
+                            )
+                        )
+                        restart_engine(database)
+                        if float(new_multiplier) <= 0 or int(new_window) <= 0:
+                            st.success(
+                                "Filtro de volume desligado. O motor foi "
+                                "reiniciado e as próximas entradas por "
+                                "rompimento voltam a valer sem exigir volume."
+                            )
+                        else:
+                            st.success(
+                                "Filtro de volume atualizado: rompimento só "
+                                "vale com volume maior que "
+                                f"{float(new_multiplier):.1f}x a média dos "
+                                f"últimos {int(new_window)} candles. O motor "
+                                "foi reiniciado e os valores já valem para "
+                                "as próximas entradas."
+                            )
+                        st.rerun()

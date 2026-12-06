@@ -70,9 +70,11 @@ class TrendTrailTests(unittest.TestCase):
         timestamp = BASE_TS + 130 * 300_000
         if direction == "up":
             close = values["donchian_upper"] + 5.0
-            return _candle(timestamp, close, step=8.0)
+            # Lote 11: o rompimento precisa de volume acima de 1,5x a
+            # média dos 20 anteriores (base 100) para entrar.
+            return _candle(timestamp, close, step=8.0, volume=200.0)
         close = values["donchian_lower"] - 5.0
-        return _candle(timestamp, close, step=8.0, bearish=True)
+        return _candle(timestamp, close, step=8.0, bearish=True, volume=200.0)
 
     def test_htf_uptrend_blocks_short_breakdown(self):
         self._feed_htf("up")
@@ -166,7 +168,8 @@ class TrendTrailTests(unittest.TestCase):
     def _breakout_at(self, timestamp):
         values = self.strategy.indicators.get_values()
         close = values["donchian_upper"] + 5.0
-        return _candle(timestamp, close, step=8.0)
+        # Lote 11: volume acima de 1,5x a média dos 20 anteriores.
+        return _candle(timestamp, close, step=8.0, volume=200.0)
 
     def test_htf_direction_expires_after_two_15m_candles_without_update(self):
         t_htf = self._warm_up_aligned()

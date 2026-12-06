@@ -45,9 +45,9 @@ def _candle(timestamp, close, step=10.0, volume=100.0, bearish=False):
     )
 
 
-def _rising_5m(count, start=50000.0, step=10.0):
+def _rising_5m(count, start=50000.0, step=10.0, volume=100.0):
     return [
-        _candle(BASE_TS + i * 300_000, start + i * step, step=8.0)
+        _candle(BASE_TS + i * 300_000, start + i * step, step=8.0, volume=volume)
         for i in range(count)
     ]
 
@@ -376,7 +376,12 @@ class RunnerSyntheticTests(unittest.TestCase):
         # Subida forte (aquece, entra comprado) e depois queda que bate
         # no stop: tem que haver pelo menos 1 posição fechada por stop.
         candles_5m = _rising_5m(300, start=50000.0, step=10.0)
-        candles_5m += _rising_5m(60, start=50000.0 + 300 * 10.0, step=10.0)
+        # Lote 11: os candles operados (após o aquecimento) precisam de
+        # volume acima de 1,5x a média dos 20 anteriores, senão o filtro
+        # barra a entrada e o teste não exercita o runner.
+        candles_5m += _rising_5m(
+            60, start=50000.0 + 300 * 10.0, step=10.0, volume=200.0
+        )
         drop_start = 50000.0 + 360 * 10.0
         for i in range(60):
             candles_5m.append(

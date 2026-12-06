@@ -75,8 +75,10 @@ ASSUMPTIONS = [
     "Só BTCUSDT, só trend_trail, alavancagem 1x, capital inicial 10.000 USDT. "
     "Risco de 2% por operação com teto de 20% por entrada (Decisão 5), pausa "
     "de 2 candles após o stop (Decisão 2), CLOSE na virada confirmada "
-    "(Decisão 1) e regra diária (Decisão do limite diário) — os mesmos "
-    "parâmetros do robô ao vivo, sem nenhum ajuste neste lote.",
+    "(Decisão 1), regra diária (Decisão do limite diário) e filtro de "
+    "volume no rompimento (Lote 11: volume maior que 1,5x a média dos 20 "
+    "candles anteriores de 5 min) — os mesmos parâmetros do robô ao vivo, "
+    "sem nenhum ajuste neste lote.",
     "Taxa taker de 0,04% por lado (entrada e saída), calculada sobre o "
     "nocional de cada trade registrado.",
     SLIPPAGE_CHOICE,
@@ -103,8 +105,9 @@ ASSUMPTIONS = [
     "dela não entra no realizado.",
     "O Monte Carlo sorteia as operações COM reposição (bootstrap, 1.000 "
     "sorteios, semente fixa 42): cada sorteio monta uma nova sequência "
-    "sorteando 174 operações dentre as observadas, podendo repetir umas e "
-    "deixar outras de fora. É um teste de robustez, não uma previsão de ganho.",
+    "sorteando {operacoes} operações dentre as observadas, podendo repetir "
+    "umas e deixar outras de fora. É um teste de robustez, não uma "
+    "previsão de ganho.",
     "Isto é só régua de calibração (decisão do Cristiano, 2026-12-05): "
     "resultado negativo NÃO é avaliação do robô nem motivo para mudar "
     "parâmetro.",
@@ -197,9 +200,9 @@ def build_report(result) -> dict:
             )
         },
         "por_que_mudou": (
-            "O número PODE mudar, e mudou por causa do modelo mais honesto — "
-            "não porque a estratégia mudou (nenhum parâmetro foi tocado). "
-            "Duas diferenças de modelo: (1) slippage de 0,05% por perna, que "
+            "O número PODE mudar, e mudou por duas razões. Primeiro, o "
+            "modelo mais honesto — não porque a estratégia mudou: (1) "
+            "slippage de 0,05% por perna, que "
             "não existia no script solto e custa "
             f"{_fmt(result.total_slippage)} USDT no total; (2) o relógio "
             "simulado da regra diária: no script solto os 30 dias caíam "
@@ -207,8 +210,13 @@ def build_report(result) -> dict:
             "entradas depois da primeira perda acumulada de ~200 USDT, o "
             "que travou 207 decisões e segurou o número de operações; aqui "
             "cada dia tem seu próprio limite, como ao vivo — por isso o "
-            "número de operações e o resultado mudam. O backtest continua "
-            "sendo só régua de calibração."
+            "número de operações e o resultado mudam. Segundo, neste lote "
+            "a estratégia mudou em um ponto só (Lote 11): o "
+            "filtro de volume bloqueou "
+            f"{result.volume_blocks} entradas por rompimento sem volume — "
+            "por isso há menos operações que na régua do backtest honesto "
+            "sem o filtro. O backtest continua sendo só régua de "
+            "calibração."
         ),
     }
 
@@ -248,6 +256,7 @@ def build_report(result) -> dict:
             "inversoes_travadas_pela_regra_do_dia": result.inversions_blocked,
             "entradas_travadas_pela_regra_do_dia": result.daily_blocks,
             "entradas_bloqueadas_pela_pausa_pos_stop": result.pause_blocks,
+            "entradas_bloqueadas_pelo_filtro_de_volume": result.volume_blocks,
             "entradas_cortadas_pelo_teto_de_20pct": result.cap_blocks,
             "trades_registrados": result.trades_recorded,
             "taxas_totais": _money(result.total_fees),
@@ -278,7 +287,10 @@ def build_report(result) -> dict:
         "patrimonio_liquido_no_corte": _money(result.equity_at_cut),
         "monte_carlo": mc,
         "comparacao_com_regua": comparison,
-        "premissas": ASSUMPTIONS,
+        "premissas": [
+            assumption.format(operacoes=len(records))
+            for assumption in ASSUMPTIONS
+        ],
         "o_que_este_backtest_nao_prova": (
             "Não prova que o robô vai ganhar dinheiro ao vivo: o passado não "
             "se repete, o stop ao vivo pode executar pior, o funding não foi "

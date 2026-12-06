@@ -561,6 +561,8 @@ class Database:
                                 "reverse_confirm_candles": 3,
                                 "risk_per_trade_pct": 2.0,
                                 "max_position_pct": 20.0,
+                                "volume_multiplier": 1.5,
+                                "volume_window": 20,
                             }
                         ),
                         now,
@@ -651,6 +653,48 @@ class Database:
                         connection,
                         "Sistema",
                         "Lote 9 — Decisão 5 (tamanho pelo risco): "
+                        + "; ".join(changed)
+                        + ".",
+                    )
+
+            # Lote 11 — filtro de volume: o rompimento só vale com volume
+            # acima de 1,5x a média dos 20 candles anteriores de 5 min.
+            # Bancos antigos (que nasceram sem esses dois parâmetros)
+            # ganham o padrão novo sozinhos na abertura do app. Quem já
+            # mudou os valores mantém os valores dele — só o parâmetro
+            # ausente é preenchido.
+            row = connection.execute(
+                "SELECT parameters FROM strategies WHERE id = 'trend_trail'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    params = json.loads(row["parameters"] or "{}")
+                except (TypeError, ValueError):
+                    params = {}
+                if not isinstance(params, dict):
+                    params = {}
+                changed = []
+                if params.get("volume_multiplier") is None:
+                    params["volume_multiplier"] = 1.5
+                    changed.append(
+                        "filtro de volume definido em 1,5x a média de "
+                        "20 candles"
+                    )
+                if params.get("volume_window") is None:
+                    params["volume_window"] = 20
+                    changed.append(
+                        "janela do filtro de volume definida em 20 candles"
+                    )
+                if changed:
+                    connection.execute(
+                        "UPDATE strategies SET parameters = ? "
+                        "WHERE id = 'trend_trail'",
+                        (json.dumps(params),),
+                    )
+                    self._event(
+                        connection,
+                        "Sistema",
+                        "Lote 11 (filtro de volume no rompimento): "
                         + "; ".join(changed)
                         + ".",
                     )
