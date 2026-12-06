@@ -835,6 +835,11 @@ class BackgroundEngine:
             strategy = self.strategies.get(position.strategy_id)
             if strategy is not None:
                 strategy.position = None
+                # Lote 9 — Decisão 2: avisar o stop é o que marca a saída
+                # (``_last_exit_ts`` + pausa de 2 candles) e grava a hora
+                # do stop no banco. Sem isso, um stop de posição com
+                # menos de 1 candle de vida passava despercebido e o robô
+                # reentrava no mesmo candle (bug de 02/12).
                 strategy.notify_stop_out(position.side, candle_timestamp)
         else:
             self.logger.error(

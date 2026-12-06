@@ -21,6 +21,15 @@ logger = logging.getLogger(__name__)
 
 QTY_STEP = Decimal("0.00001")
 
+# Pausa após o stop (Lote 9 — Decisão 2, ideia do Freqtrade): depois que
+# um stop fecha uma posição, nenhuma NOVA entrada acontece nos próximos
+# 2 candles de 5 min — nem no mesmo lado, nem no lado contrário. No
+# terceiro candle as entradas voltam ao normal. A pausa NÃO trava
+# fechamentos (stop, trailing, CLOSE, manual) nem a regra diária, e a
+# inversão do CLOSE (fechar na virada e entrar na direção contrária)
+# NÃO é uma reentrada após stop e NÃO é travada pela pausa.
+STOP_PAUSE_CANDLES = 2
+
 
 class SignalType(Enum):
     NONE = "none"
@@ -88,6 +97,14 @@ class StrategyBase(ABC):
         # Último stop executado, usado para confirmar uma reversão próxima.
         self._stop_out_ts = 0
         self._stop_out_side = ""
+        # Pausa pós-stop (Lote 9 — Decisão 2): candle de 5m em que o último
+        # stop fechou uma posição (timestamp de abertura do candle, em ms).
+        # Enquanto a pausa vale, nenhuma NOVA entrada acontece (ver
+        # ``_stop_pause_blocked``). 0 = nenhum stop registrado.
+        self._last_stop_exit_ts = 0
+        # Quantas entradas a pausa já bloqueou (só contagem, para o log e
+        # o backtest: quantas operações a pausa evitou).
+        self._pause_blocks = 0
         # Último candle do timeframe superior já processado.
         self._htf_last_ts = 0
 
@@ -105,6 +122,21 @@ class StrategyBase(ABC):
     def load_state(self) -> None:
         """Carrega a posição aberta do banco."""
         self.position = self.db.get_open_position(self.strategy_id)
+        # Pausa pós-stop (Lote 9 — Decisão 2): a hora do último stop fica
+        # gravada no banco (``last_stop_exit_ms``), então a pausa sobrevive
+        # a reiniciar o app. Como o que fica gravado é o candle do stop
+        # (e não uma contagem regressiva), uma pausa antiga já nasce
+        # vencida sozinha — reiniciar 10 min depois de um stop não trava
+        # nada. Sem a coluna (banco muito antigo), a pausa recomeça do
+        # zero e só vale em memória.
+        try:
+            settings = self.db.load_settings()
+            last_stop = int(getattr(settings, "last_stop_exit_ms", 0) or 0)
+        except Exception:
+            last_stop = 0
+        if last_stop:
+            self._last_stop_exit_ts = last_stop
+            self._last_exit_ts = last_stop
 
     def _sync_position(self, candle: Candle) -> Optional[Position]:
         """Relê a posição e registra o candle em que ela foi encerrada."""
@@ -117,9 +149,48 @@ class StrategyBase(ABC):
         return current
 
     def notify_stop_out(self, side: str, timestamp: int = 0) -> None:
-        """Registra que o stop encerrou a posição, habilitando reversão confirmada."""
+        """Registra que o stop encerrou a posição, habilitando reversão confirmada.
+
+        Lote 9 — Decisão 2 (causa raiz do bug de 02/12): o stop também
+        marca AGORA a saída — ``_last_exit_ts`` e a pausa de 2 candles.
+        Antes, ``_close_at_stop`` (no motor de fundo) só avisava o lado
+        do stop: se a posição tinha vivido menos de 1 candle, ninguém
+        tinha marcado que houve posição (``_had_position``) e a saída
+        passava despercebida — o robô entrava de novo no mesmo candle
+        em que acabara de tomar o stop. Agora a saída por stop fica
+        registrada aqui, no momento em que acontece, e não depende de
+        um candle fechar com a posição aberta.
+
+        ``timestamp`` é o candle de 5m em que o stop bateu (o motor de
+        fundo passa o candle quando o stop é no candle, e 0 quando é o
+        stop em tempo real entre candles — aí vale o candle que está se
+        formando agora). A pausa trava a entrada no candle do stop e no
+        seguinte, e libera no terceiro (ver ``_stop_pause_blocked``).
+        A hora do stop também é gravada no banco, então a pausa
+        sobrevive a reiniciar o app.
+        """
+        now_ms = int(time.time() * 1000)
         self._stop_out_side = side
-        self._stop_out_ts = timestamp or int(time.time() * 1000)
+        self._stop_out_ts = timestamp or now_ms
+        stop_candle_ts = timestamp or self._candle_open_ts(now_ms)
+        self._last_exit_ts = stop_candle_ts
+        self._last_stop_exit_ts = stop_candle_ts
+        self._had_position = False
+        self.position = None
+        try:
+            self.db.record_last_stop_exit(stop_candle_ts)
+        except Exception as exc:  # a pausa continua valendo em memória
+            logger.warning(
+                "Não foi possível gravar a hora do último stop no banco "
+                "(a pausa pós-stop vale só em memória até reiniciar): %s",
+                exc,
+            )
+        logger.info(
+            "Stop executado (%s): pausa de %d candles — sem novas entradas "
+            "neste candle nem no próximo.",
+            side,
+            STOP_PAUSE_CANDLES,
+        )
 
     def confirm_entry(self, position: Position) -> None:
         """Registra que a decisão de entrada foi executada pelo motor.
@@ -130,11 +201,22 @@ class StrategyBase(ABC):
         fazia quando executava a ordem ela mesma. Quando o resultado é
         um fechamento (Lote 9: CLOSE sem inversão), a posição recebida
         está fechada e a estratégia passa a não ter posição.
+
+        Lote 9 — Decisão 2 (causa raiz do bug de 02/12): a entrada
+        marca ``_had_position``. Antes, nada marcava que houve posição
+        entre a entrada e o primeiro candle fechado com ela aberta — se
+        o stop batesse antes disso, a saída não era registrada e o robô
+        reentrava no mesmo candle. Com a marca, qualquer saída depois
+        da entrada é detectada, mesmo que a posição viva menos de 1
+        candle. No fechamento a marca é mantida de propósito: é ela que
+        deixa ``_sync_position`` registrar o candle da saída no próximo
+        candle fechado.
         """
         if position.status == "closed":
             self.position = None
         else:
             self.position = position
+            self._had_position = True
         self._stop_out_side = ""
 
     # ---------- risco ----------
@@ -182,7 +264,45 @@ class StrategyBase(ABC):
             return False
         if candle_ts and candle_ts <= self._last_exit_ts:
             return False
+        if self._stop_pause_blocked(candle_ts):
+            return False
         return True
+
+    def _timeframe_ms(self) -> int:
+        """Duração de um candle do timeframe da estratégia, em ms."""
+        value = (self.timeframe or "5m").strip().lower()
+        try:
+            if value.endswith("m"):
+                return int(value[:-1]) * 60_000
+            if value.endswith("h"):
+                return int(value[:-1]) * 3_600_000
+            if value.endswith("d"):
+                return int(value[:-1]) * 86_400_000
+        except ValueError:
+            pass
+        return 5 * 60_000
+
+    def _candle_open_ts(self, timestamp_ms: int) -> int:
+        """Abertura do candle que contém ``timestamp_ms`` (arredonda para baixo)."""
+        tf_ms = self._timeframe_ms()
+        if tf_ms <= 0:
+            return timestamp_ms
+        return (timestamp_ms // tf_ms) * tf_ms
+
+    def _stop_pause_blocked(self, candle_ts: int = 0) -> bool:
+        """True quando a pausa pós-stop trava novas entradas neste candle.
+
+        A pausa vale para o candle do stop e para o seguinte, e libera no
+        terceiro: entrada liberada só quando ``candle_ts`` chega a 2
+        candles de 5 min depois do candle do stop. Sem stop registrado,
+        ou sem timestamp de candle, nunca trava. Só saídas por stop
+        marcam a pausa (``notify_stop_out``) — fechar por CLOSE, por
+        trailing ou manualmente não cria pausa nenhuma.
+        """
+        if not self._last_stop_exit_ts or not candle_ts:
+            return False
+        tf_ms = self._timeframe_ms()
+        return candle_ts < self._last_stop_exit_ts + STOP_PAUSE_CANDLES * tf_ms
 
     # ---------- interface ----------
     @abstractmethod
@@ -259,6 +379,10 @@ class TrendTrailStrategy(StrategyBase):
     Saída por virada (Lote 9): com posição aberta, se o 15m e o 5m virarem
     para o lado contrário e o candle de 5m confirmar, emite CLOSE — fecha
     a posição (com lucro ou prejuízo) e inverte se a entrada permitir.
+    Pausa pós-stop (Lote 9 — Decisão 2): depois que um stop fecha uma
+    posição, nenhuma nova entrada acontece no candle do stop nem no
+    seguinte (só no terceiro); a inversão do CLOSE não é travada pela
+    pausa, porque não é uma reentrada após stop.
     """
 
     def __init__(
@@ -451,6 +575,30 @@ class TrendTrailStrategy(StrategyBase):
         signal_type = SignalType.BUY if side == "long" else SignalType.SELL
         return Signal(signal_type, candle.close, qty, stop, reason)
 
+    def _entry_side(self, candle: Candle, vals: dict) -> str:
+        """Devolve "long", "short" ou "" conforme o sinal de entrada.
+
+        É a mesma condição que ``on_candle_closed`` já usava (15m manda
+        na direção; 5m confirma com rompimento Donchian ou reversão
+        pós-stop), só reunida num lugar para a pausa pós-stop poder
+        contar quantas entradas ela bloqueou sem duplicar a condição.
+        """
+        long_trend, short_trend = self._trend()
+        upper = vals.get("donchian_prev_upper")
+        lower = vals.get("donchian_prev_lower")
+        breakout_long = upper is not None and candle.close > upper
+        breakout_short = lower is not None and candle.close < lower
+        htf = self._htf_trend
+        if htf == "long" and long_trend and (
+            breakout_long or self._reversal_confirmed(candle, "long")
+        ):
+            return "long"
+        if htf == "short" and short_trend and (
+            breakout_short or self._reversal_confirmed(candle, "short")
+        ):
+            return "short"
+        return ""
+
     def on_candle_closed(self, candle: Candle) -> Signal:
         # A direção do 15m expira antes de qualquer decisão de entrada.
         self._expire_stale_htf_trend(candle.timestamp)
@@ -512,29 +660,46 @@ class TrendTrailStrategy(StrategyBase):
             return Signal(SignalType.NONE, candle.close, reason="posicao aberta")
 
         if not self._can_enter(candle.timestamp) or atr <= 0:
+            # Pausa pós-stop (Lote 9 — Decisão 2): quando a trava que
+            # barrou a entrada é a pausa, avalia se haveria entrada
+            # neste candle só para contar e registrar — a decisão de
+            # travar continua sendo a de ``_can_enter``. A pausa não
+            # trava o CLOSE nem fechamentos: aqui só há entradas novas
+            # (sem posição aberta), e a inversão do CLOSE nem passa por
+            # aqui — ela nasce no ramo de posição aberta, acima.
+            if atr > 0 and self._stop_pause_blocked(candle.timestamp):
+                side = self._entry_side(candle, vals)
+                if side:
+                    self._pause_blocks += 1
+                    logger.info(
+                        "Pausa após stop: entrada %s bloqueada no candle "
+                        "%s (pausa nº %d).",
+                        side,
+                        candle.timestamp,
+                        self._pause_blocks,
+                    )
+                    return Signal(
+                        SignalType.NONE,
+                        candle.close,
+                        reason=(
+                            "pausa de 2 candles após o stop: sem novas "
+                            "entradas neste candle"
+                        ),
+                    )
             return Signal(SignalType.NONE, candle.close)
 
-        long_trend, short_trend = self._trend()
-        upper = vals.get("donchian_prev_upper")
-        lower = vals.get("donchian_prev_lower")
-        breakout_long = upper is not None and candle.close > upper
-        breakout_short = lower is not None and candle.close < lower
-        htf = self._htf_trend
-
         # O 15 min manda na direção; o 5 min só pode operar a favor dele.
-        if htf == "long" and long_trend and (
-            breakout_long or self._reversal_confirmed(candle, "long")
-        ):
-            return self._enter(
-                candle, "long", atr, "tendencia 15m de alta confirmada no 5m"
-            )
-        if htf == "short" and short_trend and (
-            breakout_short or self._reversal_confirmed(candle, "short")
-        ):
-            return self._enter(
-                candle, "short", atr, "tendencia 15m de baixa confirmada no 5m"
-            )
-        return Signal(SignalType.NONE, candle.close)
+        side = self._entry_side(candle, vals)
+        if not side:
+            return Signal(SignalType.NONE, candle.close)
+        return self._enter(
+            candle,
+            side,
+            atr,
+            "tendencia 15m de alta confirmada no 5m"
+            if side == "long"
+            else "tendencia 15m de baixa confirmada no 5m",
+        )
 
     def on_price_update(self, price: float) -> Signal:
         self.position = self.db.get_open_position(self.strategy_id)

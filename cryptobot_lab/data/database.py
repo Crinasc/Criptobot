@@ -35,6 +35,12 @@ class Settings:
     # patrimônio, daily_loss_profit_share_pct% do lucro já realizado no dia).
     daily_loss_pct: float = 2.0
     daily_loss_profit_share_pct: float = 50.0
+    # Pausa pós-stop (Lote 9 — Decisão 2): timestamp (ms) de abertura do
+    # candle de 5m em que o último stop fechou uma posição. 0 = nenhum
+    # stop registrado. Fica gravado para a pausa valer após reiniciar o
+    # app; como é o candle do stop (e não uma contagem), uma pausa antiga
+    # já nasce vencida sozinha.
+    last_stop_exit_ms: int = 0
 
     @property
     def effective_futures_api_key(self) -> str:
@@ -247,7 +253,8 @@ class Database:
                     futures_can_trade INTEGER NOT NULL DEFAULT 0,
                     futures_last_checked_at TEXT NOT NULL DEFAULT '',
                     daily_loss_pct REAL NOT NULL DEFAULT 2.0,
-                    daily_loss_profit_share_pct REAL NOT NULL DEFAULT 50.0
+                    daily_loss_profit_share_pct REAL NOT NULL DEFAULT 50.0,
+                    last_stop_exit_ms INTEGER NOT NULL DEFAULT 0
                 )
             """)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(settings)").fetchall()}
@@ -271,6 +278,7 @@ class Database:
                 "futures_last_checked_at": "TEXT NOT NULL DEFAULT ''",
                 "daily_loss_pct": "REAL NOT NULL DEFAULT 2.0",
                 "daily_loss_profit_share_pct": "REAL NOT NULL DEFAULT 50.0",
+                "last_stop_exit_ms": "INTEGER NOT NULL DEFAULT 0",
             }
             for column_name, column_def in migrations.items():
                 if column_name not in columns:
@@ -569,6 +577,7 @@ class Database:
             futures_last_checked_at=row["futures_last_checked_at"] if "futures_last_checked_at" in keys else "",
             daily_loss_pct=float(row["daily_loss_pct"]) if "daily_loss_pct" in keys else 2.0,
             daily_loss_profit_share_pct=float(row["daily_loss_profit_share_pct"]) if "daily_loss_profit_share_pct" in keys else 50.0,
+            last_stop_exit_ms=int(row["last_stop_exit_ms"]) if "last_stop_exit_ms" in keys else 0,
         )
         settings.validate()
         return settings
@@ -660,6 +669,21 @@ class Database:
                 connection,
                 "Configurações",
                 f"Chaves da {product_name} atualizadas ({status_text}).",
+            )
+
+    def record_last_stop_exit(self, timestamp_ms: int) -> None:
+        """Grava o candle do último stop (pausa pós-stop sobrevive a restart).
+
+        Atualiza SÓ esta coluna, de propósito: o ``save_settings`` inteiro
+        reescreve todas as configurações e tem uma trava que impede
+        trocar ambiente/chaves com posição aberta ou robô ligado — um
+        stop não pode esbarrar nisso nem sobrescrever uma mudança feita
+        na tela no mesmo instante. (Lote 9 — Decisão 2.)
+        """
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE settings SET last_stop_exit_ms = ? WHERE id = 1",
+                (int(timestamp_ms),),
             )
 
     def set_execution_mode(self, mode: str) -> None:
