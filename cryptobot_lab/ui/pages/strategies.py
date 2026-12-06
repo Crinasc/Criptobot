@@ -4,8 +4,8 @@ import json
 
 import streamlit as st
 
-from cryptobot_lab.data.database import Database
-from cryptobot_lab.ui.engine_manager import ensure_engine_running
+from cryptobot_lab.data.database import Database, StrategyConfig
+from cryptobot_lab.ui.engine_manager import ensure_engine_running, restart_engine
 from cryptobot_lab.core.strategy import supported_strategy_ids
 from cryptobot_lab.ui.theme import (
     empty_state,
@@ -148,3 +148,70 @@ def strategies(database: Database) -> None:
                 enabled=is_supported and enabled,
                 parameters=parameters,
             )
+            if is_supported:
+                # Lote 9 — Decisão 5: o risco por operação e o teto por
+                # entrada ficam guardados nos parâmetros da estratégia
+                # e podem ser mudados aqui, sem mexer em código. Salvar
+                # reinicia o motor, então os valores novos já valem
+                # para as próximas entradas (a posição aberta não muda).
+                with st.expander("Tamanho da entrada (risco por operação)"):
+                    st.caption(
+                        "O tamanho de cada entrada sai da conta: risco "
+                        "÷ distância até o stop, já com a taxa. O teto "
+                        "corta o tamanho quando a conta passa dele. "
+                        "Exemplo: conta de 10.000, risco 2% (200) e "
+                        "stop a 1.000 de distância — a conta daria "
+                        "0,19238 BTC, mas o teto de 20% (2.000) corta "
+                        "para 0,04 BTC."
+                    )
+                    try:
+                        current_risk = float(parameters.get("risk_per_trade_pct", 2.0))
+                    except (TypeError, ValueError):
+                        current_risk = 2.0
+                    try:
+                        current_cap = float(parameters.get("max_position_pct", 20.0))
+                    except (TypeError, ValueError):
+                        current_cap = 20.0
+                    new_risk = st.number_input(
+                        "Risco por operação (% do patrimônio)",
+                        min_value=0.1,
+                        max_value=10.0,
+                        value=current_risk,
+                        step=0.1,
+                        key=f"risk_per_trade_{strategy.id}",
+                        help="Quanto o robô aceita perder se o stop bater: 2% de 10.000 = 200 por operação.",
+                    )
+                    new_cap = st.number_input(
+                        "Teto por entrada (% do patrimônio)",
+                        min_value=1.0,
+                        max_value=100.0,
+                        value=current_cap,
+                        step=1.0,
+                        key=f"max_position_{strategy.id}",
+                        help="Maior entrada permitida, mesmo quando a conta do risco dá mais que isso.",
+                    )
+                    if st.button("Salvar tamanho", key=f"save_sizing_{strategy.id}"):
+                        new_parameters = dict(parameters)
+                        new_parameters["risk_per_trade_pct"] = float(new_risk)
+                        new_parameters["max_position_pct"] = float(new_cap)
+                        database.save_strategy(
+                            StrategyConfig(
+                                id=strategy.id,
+                                name=strategy.name,
+                                enabled=strategy.enabled,
+                                symbol=strategy.symbol,
+                                timeframe=strategy.timeframe,
+                                parameters=json.dumps(new_parameters),
+                                created_at=strategy.created_at,
+                                updated_at=strategy.updated_at,
+                            )
+                        )
+                        restart_engine(database)
+                        st.success(
+                            "Tamanho atualizado: risco de "
+                            f"{float(new_risk):.1f}% por operação e teto de "
+                            f"{float(new_cap):.0f}% por entrada. O motor foi "
+                            "reiniciado e os valores já valem para as "
+                            "próximas entradas."
+                        )
+                        st.rerun()

@@ -362,7 +362,7 @@ class TestConfigurationTests(unittest.TestCase):
         params = json.loads(strategy.parameters)
         self.assertEqual(params["max_position_pct"], 20.0)
         self.assertEqual(params["higher_timeframe"], "15m")
-        self.assertEqual(params["risk_per_trade_pct"], 1.0)
+        self.assertEqual(params["risk_per_trade_pct"], 2.0)
 
     def test_settings_defaults_and_test_configuration(self):
         settings = self.db.load_settings()
