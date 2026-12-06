@@ -150,13 +150,13 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertTrue(opened.success, opened.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 8999.00, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 1001.00, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 8999.00, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 1001.00, places=2)
 
         # Preço sobe para 120: unrealized dos 10 = 200 - 1,00 de taxa.
         self.engine.update_position_price(STRATEGY, 120.0)
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.unrealized_pnl, 199.00, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 199.00, places=2)
 
         # Parcial: vende 5 @120. A perna devolve 500 + 0,50 de taxa de
         # entrada e soma só o net da perna (98,90); o unrealized dos 5
@@ -165,11 +165,11 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertTrue(partial.success, partial.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 9598.40, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 500.50, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 98.90, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 99.50, places=2)
-        self.assertAlmostEqual(wallet.total_equity, 10198.40, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 9598.40, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 500.50, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 98.90, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 99.50, places=2)
+        self.assertAlmostEqual(float(wallet.total_equity), 10198.40, places=2)
 
         # Total: vende os 5 restantes @120. Disponível e realizado finais
         # são os do relatório (10.197,80 / 197,80), sem contar o parcial
@@ -178,15 +178,15 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertTrue(total.success, total.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 10197.80, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 0.0, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 197.80, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 0.0, places=2)
-        self.assertAlmostEqual(wallet.total_equity, 10197.80, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 10197.80, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 197.80, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.total_equity), 10197.80, places=2)
 
         position = self.db.get_position(opened.position.id)
         self.assertEqual(position.status, "closed")
-        self.assertAlmostEqual(position.realized_pnl, 197.80, places=2)
+        self.assertAlmostEqual(float(position.realized_pnl), 197.80, places=2)
 
     def test_long_total_close_without_partial_has_no_regression(self):
         """Fechamento total sem parcial prévio continua correto."""
@@ -199,10 +199,10 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertTrue(result.success, result.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 10197.80, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 0.0, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 197.80, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 10197.80, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 197.80, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 0.0, places=2)
 
     def test_short_partial_then_total_simulated(self):
         """NF4 + NF17 no short simulado: parcial + total, uma só vez."""
@@ -212,37 +212,37 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertTrue(opened.success, opened.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 8999.00, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 1001.00, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 8999.00, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 1001.00, places=2)
 
         # Preço cai para 80: unrealized dos 10 = 200 - 1,00 de taxa.
         self.engine.update_position_price(STRATEGY, 80.0)
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.unrealized_pnl, 199.00, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 199.00, places=2)
 
         # Recompra 5 @80: net da perna 100 - 0,40 - 0,50 = 99,10.
         partial = self.engine.execute_buy(STRATEGY, SYMBOL, 80.0, quantity=5.0)
         self.assertTrue(partial.success, partial.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 9598.60, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 500.50, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 99.10, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 99.50, places=2)
-        self.assertAlmostEqual(wallet.total_equity, 10198.60, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 9598.60, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 500.50, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 99.10, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 99.50, places=2)
+        self.assertAlmostEqual(float(wallet.total_equity), 10198.60, places=2)
 
         total = self.engine.execute_buy(STRATEGY, SYMBOL, 80.0)
         self.assertTrue(total.success, total.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 10198.20, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 0.0, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 198.20, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 10198.20, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 198.20, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 0.0, places=2)
 
         position = self.db.get_position(opened.position.id)
         self.assertEqual(position.status, "closed")
-        self.assertAlmostEqual(position.realized_pnl, 198.20, places=2)
+        self.assertAlmostEqual(float(position.realized_pnl), 198.20, places=2)
 
     def test_demo_short_close_counts_realized_pnl_once(self):
         """C5: fechar short em Demo Futures soma o P&L uma única vez.
@@ -299,25 +299,25 @@ class WalletAccountingTests(unittest.TestCase):
         self.assertTrue(partial.success, partial.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.available_balance, 9598.60, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 500.50, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 99.10, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 99.50, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 9598.60, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 500.50, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 99.10, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 99.50, places=2)
 
         total = demo_engine.execute_buy(STRATEGY, SYMBOL, 80.0)
         self.assertTrue(total.success, total.message)
 
         wallet = self.db.load_wallet()
-        self.assertAlmostEqual(wallet.invested_capital, 0.0, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, 198.20, places=2)
-        self.assertAlmostEqual(wallet.unrealized_pnl, 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), 198.20, places=2)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), 0.0, places=2)
         # Sem o sync da carteira (removido com o Spot), o disponível final
         # é a contabilidade local: 10.198,20.
-        self.assertAlmostEqual(wallet.available_balance, 10198.20, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 10198.20, places=2)
 
         position = self.db.get_position(position_id)
         self.assertEqual(position.status, "closed")
-        self.assertAlmostEqual(position.realized_pnl, 198.20, places=2)
+        self.assertAlmostEqual(float(position.realized_pnl), 198.20, places=2)
 
     def test_release_margin_warns_when_releasing_more_than_invested(self):
         """NF19: devolver mais margem que o investido registra warning."""

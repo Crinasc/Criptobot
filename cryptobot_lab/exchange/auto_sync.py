@@ -175,7 +175,11 @@ def save_sync_cache(database: Database, state: Any) -> None:
     temporary = path.with_suffix(".tmp")
     with _cache_lock:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        # default=float: o snapshot traz dinheiro em Decimal (fronteira
+        # da Binance) e o cache em disco é JSON — o JSON guarda float
+        # (cache de exibição, não contabilidade); quem lê converte de
+        # volta com to_money na fronteira de uso.
+        temporary.write_text(json.dumps(payload, default=float), encoding="utf-8")
         temporary.replace(path)
 
 

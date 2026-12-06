@@ -171,6 +171,7 @@ class StopPauseTests(unittest.TestCase):
         return position.stop_price
 
     def _flip_and_close(self, reverse_side, start_close_5m):
+        start_close_5m = float(start_close_5m)
         """Vira o 15m e alimenta 5m até o primeiro CLOSE; devolve o sinal."""
         htf_direction = "down" if reverse_side == "short" else "up"
         last_htf_close = 52380.0 if reverse_side == "short" else 47620.0
@@ -285,7 +286,7 @@ class StopPauseTests(unittest.TestCase):
         position = self._open_long()
         # Vira o 5m para baixa com a posição ainda aberta (o stop não é
         # aplicado no nível da estratégia, só o motor o executa).
-        last_close = position.entry_price
+        last_close = float(position.entry_price)
         for index in range(60):
             last_close -= 10.0
             self.strategy.on_candle_closed(
@@ -361,11 +362,11 @@ class StopPauseTests(unittest.TestCase):
         self.strategy._last_stop_exit_ts = pause_ts
         self.strategy._last_exit_ts = pause_ts
         # Trailing continua subindo o stop com a pausa pendente.
-        signal = self.strategy.on_price_update(position.entry_price + 500.0)
+        signal = self.strategy.on_price_update(float(position.entry_price) + 500.0)
         self.assertEqual(signal.type, SignalType.UPDATE_STOP)
         # Fechamento manual continua funcionando com a pausa pendente.
         result = self.engine.execute_sell(
-            "trend_trail", "BTCUSDT", position.entry_price + 500.0,
+            "trend_trail", "BTCUSDT", float(position.entry_price) + 500.0,
             close_position=True,
         )
         self.assertTrue(result.success, result.message)

@@ -102,10 +102,10 @@ class BinanceTruthTests(unittest.TestCase):
         # 10000 - 1001 (reserva) + 0,5 (ajuste) + 500,25 (parcial, já com
         # o P&L -0,75) + 500,25 (reconciliação) = 9999,25: o prejuízo de
         # 0,75 do fechamento parcial continua contabilizado.
-        self.assertAlmostEqual(wallet.available_balance, 9999.25, places=2)
-        self.assertNotAlmostEqual(wallet.available_balance, 10000.0, places=2)
-        self.assertAlmostEqual(wallet.realized_pnl, realized_before, places=2)
-        self.assertAlmostEqual(wallet.invested_capital, 0.0, places=2)
+        self.assertAlmostEqual(float(wallet.available_balance), 9999.25, places=2)
+        self.assertNotAlmostEqual(float(wallet.available_balance), 10000.0, places=2)
+        self.assertAlmostEqual(float(wallet.realized_pnl), float(realized_before), places=2)
+        self.assertAlmostEqual(float(wallet.invested_capital), 0.0, places=2)
         closed = self.db.get_position(position.id)
         self.assertEqual(closed.status, "closed")
         self.assertTrue(

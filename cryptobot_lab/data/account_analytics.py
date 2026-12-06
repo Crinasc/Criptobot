@@ -4,11 +4,18 @@ As ordens importadas não têm posição local, então o P&L do app é reconstru
 com FIFO por par, nos dois lados: cada compra abre um lote long (ou fecha um
 short) e cada venda fecha um lote long (ou abre um lote short). Os preços
 atuais (snapshot da conta) alimentam o resultado aberto.
+
+Dinheiro em Decimal (Lote 9 — Decisão 4): preços dos lotes, taxas e P&L
+são Decimal. As QUANTIDADES dos lotes continuam float (não são dinheiro)
+e só viram Decimal na multiplicação pelo preço.
 """
 
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
+
+from cryptobot_lab.money import FOUR_DP, ZERO, quantize_money, to_money
 
 EPSILON = 1e-12
 
@@ -173,38 +180,39 @@ def _fifo(
     environment: str | None = None,
     holdings: dict[str, float] | None = None,
 ) -> tuple[
-    list[tuple[datetime | None, float, int, str]],
-    dict[str, deque[list[float]]],
-    dict[str, float],
+    list[tuple[datetime | None, Decimal, int, str]],
+    dict[str, deque[list[Any]]],
+    dict[str, Decimal],
 ]:
     """Processa as ordens em FIFO, nos dois lados.
 
     Cada lote guarda ``[quantidade, preço unitário, id, exchange_order_id,
-    lado]``. No lote long o preço unitário é o custo com a taxa de compra;
-    no lote short é o valor líquido recebido por unidade na venda (preço
-    menos a taxa). Uma compra fecha shorts antes de abrir long; uma venda
+    lado]``. A quantidade é float; o preço unitário é Decimal. No lote
+    long o preço unitário é o custo com a taxa de compra; no lote short
+    é o valor líquido recebido por unidade na venda (preço menos a
+    taxa). Uma compra fecha shorts antes de abrir long; uma venda
     fecha longs antes de abrir short. A taxa da ordem é repartida entre a
     parte que fecha e a parte que abre, na proporção das quantidades.
 
     Retorna fechamentos realizados, lotes abertos e P&L realizado atribuído
     a cada abertura (por exchange_order_id ou id:<db_id>).
     """
-    lots: dict[str, deque[list[float]]] = defaultdict(deque)
+    lots: dict[str, deque[list[Any]]] = defaultdict(deque)
     # (executed_at, pnl, trade_id, exchange_order_id)
-    sales: list[tuple[datetime | None, float, int, str]] = []
-    opening_realized: dict[str, float] = {}
+    sales: list[tuple[datetime | None, Decimal, int, str]] = []
+    opening_realized: dict[str, Decimal] = {}
 
     ordered = sorted(real_trades(trades, environment), key=_fifo_sort_key)
     pending_out = _unexplained_outflow(ordered, holdings) if holdings is not None else {}
 
-    def _credit_opening(lot: list[Any], pnl_value: float) -> None:
+    def _credit_opening(lot: list[Any], pnl_value: Decimal) -> None:
         trade_id = int(lot[2]) if len(lot) > 2 else 0
         exchange_order_id = str(lot[3]) if len(lot) > 3 else ""
         if exchange_order_id:
-            opening_realized[exchange_order_id] = opening_realized.get(exchange_order_id, 0.0) + pnl_value
+            opening_realized[exchange_order_id] = opening_realized.get(exchange_order_id, ZERO) + pnl_value
         if trade_id:
             key = f"id:{trade_id}"
-            opening_realized[key] = opening_realized.get(key, 0.0) + pnl_value
+            opening_realized[key] = opening_realized.get(key, ZERO) + pnl_value
 
     def _trade_ref(trade: Any) -> tuple[int, str]:
         return (
@@ -217,8 +225,8 @@ def _fifo(
         if quantity <= 0:
             continue
         symbol = str(trade.symbol).upper()
-        fee = float(trade.fee)
-        price = float(trade.price)
+        fee = to_money(trade.fee)
+        price = to_money(trade.price)
         queue = lots[symbol]
         trade_id, exchange_order_id = _trade_ref(trade)
 
@@ -232,39 +240,39 @@ def _fifo(
             # Compra: primeiro fecha short; o que sobrar abre long.
             matched, closed_qty = _consume(queue, "short", quantity)
             if closed_qty > EPSILON:
-                close_fee = fee * (closed_qty / quantity)
+                close_fee = fee * (to_money(closed_qty) / to_money(quantity))
                 pnl = (
-                    sum(take * (lot[1] - price) for lot, take in matched)
+                    sum(to_money(take) * (lot[1] - price) for lot, take in matched)
                     - close_fee
                 )
                 for lot, take in matched:
-                    lot_pnl = take * (lot[1] - price) - close_fee * (take / closed_qty)
+                    lot_pnl = to_money(take) * (lot[1] - price) - close_fee * (to_money(take) / to_money(closed_qty))
                     _credit_opening(lot, lot_pnl)
                 sales.append((_parse_time(trade.executed_at), pnl, trade_id, exchange_order_id))
             remaining = quantity - closed_qty
             if remaining > EPSILON:
-                open_fee = fee * (remaining / quantity)
-                unit_cost = (price * remaining + open_fee) / remaining
+                open_fee = fee * (to_money(remaining) / to_money(quantity))
+                unit_cost = (price * to_money(remaining) + open_fee) / to_money(remaining)
                 queue.append([remaining, unit_cost, trade_id, exchange_order_id, "long"])
             continue
 
         # Venda: primeiro fecha long; o que sobrar abre short.
         matched, closed_qty = _consume(queue, "long", quantity)
         if closed_qty > EPSILON:
-            close_fee = fee * (closed_qty / quantity)
+            close_fee = fee * (to_money(closed_qty) / to_money(quantity))
             pnl = (
-                price * closed_qty
+                price * to_money(closed_qty)
                 - close_fee
-                - sum(take * lot[1] for lot, take in matched)
+                - sum(to_money(take) * lot[1] for lot, take in matched)
             )
             for lot, take in matched:
-                lot_pnl = take * price - close_fee * (take / closed_qty) - take * lot[1]
+                lot_pnl = to_money(take) * price - close_fee * (to_money(take) / to_money(closed_qty)) - to_money(take) * lot[1]
                 _credit_opening(lot, lot_pnl)
             sales.append((_parse_time(trade.executed_at), pnl, trade_id, exchange_order_id))
         remaining = quantity - closed_qty
         if remaining > EPSILON:
-            open_fee = fee * (remaining / quantity)
-            unit_proceeds = (price * remaining - open_fee) / remaining
+            open_fee = fee * (to_money(remaining) / to_money(quantity))
+            unit_proceeds = (price * to_money(remaining) - open_fee) / to_money(remaining)
             queue.append([remaining, unit_proceeds, trade_id, exchange_order_id, "short"])
 
     return sales, lots, opening_realized
@@ -308,7 +316,7 @@ def summarize(
     environment: str | None = None,
     today: datetime | None = None,
     holdings: dict[str, float] | None = None,
-) -> dict[str, float]:
+) -> dict[str, Decimal]:
     """Resume resultado realizado/aberto das ordens reais.
 
     ``prices`` é indexado por símbolo (ex.: ``BTCUSDT``). ``holdings`` é o
@@ -316,41 +324,46 @@ def summarize(
     os lotes abertos — mas só para o ativo que aparece no saldo: no Futures o
     snapshot só traz USDT, então um long de BTC não é cortado por não aparecer
     no saldo. ``today`` permite fixar a data de referência nos testes.
+    Devolve Decimal (arredondado a 4 casas, como antes).
     """
     prices = prices or {}
     reference = today or datetime.now(timezone.utc)
     today_date = reference.astimezone().date()
 
     sales, lots, _ = _fifo(trades, environment, holdings=holdings)
-    realized_total = sum(pnl for _, pnl, _, _ in sales)
+    realized_total = sum((pnl for _, pnl, _, _ in sales), ZERO)
     realized_today = sum(
-        pnl
-        for executed_at, pnl, _, _ in sales
-        if executed_at and executed_at.astimezone().date() == today_date
+        (
+            pnl
+            for executed_at, pnl, _, _ in sales
+            if executed_at and executed_at.astimezone().date() == today_date
+        ),
+        ZERO,
     )
     if holdings is not None:
         lots = _reconcile_holdings(lots, holdings)
 
-    unrealized_total = 0.0
+    unrealized_total = ZERO
     for symbol, queue in lots.items():
         current_price = prices.get(symbol)
         if current_price is None:
             continue
+        current_price = to_money(current_price)
         for lot in queue:
             lot_qty, unit_cost = lot[0], lot[1]
             if lot_qty <= EPSILON:
                 continue
             if _lot_side(lot) == "short":
                 # Short ganha quando o preço cai abaixo do valor recebido.
-                unrealized_total += lot_qty * (unit_cost - current_price)
+                unrealized_total += to_money(lot_qty) * (unit_cost - current_price)
             else:
-                unrealized_total += lot_qty * (current_price - unit_cost)
+                unrealized_total += to_money(lot_qty) * (current_price - unit_cost)
 
     return {
-        "realized_total": round(realized_total, 4),
-        "realized_today": round(realized_today, 4),
-        "unrealized_total": round(unrealized_total, 4),
-        "total": round(realized_total + unrealized_total, 4),
+        "realized_total": quantize_money(realized_total, FOUR_DP),
+        "realized_today": quantize_money(realized_today, FOUR_DP),
+        "unrealized_total": quantize_money(unrealized_total, FOUR_DP),
+        "total": quantize_money(realized_total + unrealized_total, FOUR_DP),
     }
 
 
@@ -362,17 +375,17 @@ def realized_series(
     """Série do resultado realizado acumulado (FIFO) das ordens reais."""
     sales, _, _ = _fifo(trades, environment, holdings=holdings)
     points: list[dict[str, Any]] = []
-    cumulative = 0.0
+    cumulative = ZERO
     for executed_at, pnl, _, _ in sales:
         if executed_at is None:
             continue
         cumulative += pnl
-        points.append({"time": executed_at, "value": round(cumulative, 4)})
+        points.append({"time": executed_at, "value": quantize_money(cumulative, FOUR_DP)})
 
     if points:
         points.insert(
             0,
-            {"time": points[0]["time"] - timedelta(minutes=1), "value": 0.0},
+            {"time": points[0]["time"] - timedelta(minutes=1), "value": ZERO},
         )
     return points
 
@@ -381,7 +394,7 @@ def realized_pnl_map(
     trades: list[Any],
     environment: str | None = None,
     holdings: dict[str, float] | None = None,
-) -> dict[str, float]:
+) -> dict[str, Decimal]:
     """Mapa trade -> P&L final (realizado para fechamentos, e realizado atribuído a aberturas).
 
     A chave é ``exchange_order_id`` quando existir, senão ``id:<db_id>``.
@@ -390,7 +403,7 @@ def realized_pnl_map(
     negativo/positivo).
     """
     sales, _, opening_realized = _fifo(trades, environment, holdings=holdings)
-    mapping: dict[str, float] = {}
+    mapping: dict[str, Decimal] = {}
     for _, pnl, trade_id, exchange_order_id in sales:
         if exchange_order_id:
             mapping[exchange_order_id] = pnl
@@ -399,7 +412,7 @@ def realized_pnl_map(
     # Adiciona o P&L atribuído a aberturas (realizado). Para aberturas com saldo,
     # isso é só a parte fechada; o não realizado será adicionado separadamente.
     for key, pnl in opening_realized.items():
-        mapping[key] = mapping.get(key, 0.0) + pnl
+        mapping[key] = mapping.get(key, ZERO) + pnl
     return mapping
 
 
@@ -408,18 +421,19 @@ def unrealized_pnl_map(
     prices: dict[str, float] | None = None,
     environment: str | None = None,
     holdings: dict[str, float] | None = None,
-) -> dict[str, float]:
+) -> dict[str, Decimal]:
     """Mapa de abertura -> P&L não realizado, por lote ainda em carteira.
 
     A chave é a ordem que abriu o lote (compra long ou venda short).
     """
     prices = prices or {}
     _, lots, _ = _fifo(trades, environment, holdings=holdings)
-    mapping: dict[str, float] = {}
+    mapping: dict[str, Decimal] = {}
     for symbol, queue in lots.items():
         current_price = prices.get(symbol)
         if current_price is None:
             continue
+        current_price = to_money(current_price)
         for lot in queue:
             lot_qty, unit_cost = lot[0], lot[1]
             if lot_qty <= EPSILON:
@@ -427,24 +441,27 @@ def unrealized_pnl_map(
             trade_id = lot[2] if len(lot) > 2 else 0
             exchange_order_id = lot[3] if len(lot) > 3 else ""
             if _lot_side(lot) == "short":
-                pnl = lot_qty * (unit_cost - current_price)
+                pnl = to_money(lot_qty) * (unit_cost - current_price)
             else:
-                pnl = lot_qty * (current_price - unit_cost)
+                pnl = to_money(lot_qty) * (current_price - unit_cost)
             if exchange_order_id:
-                mapping[exchange_order_id] = mapping.get(exchange_order_id, 0.0) + pnl
+                mapping[exchange_order_id] = mapping.get(exchange_order_id, ZERO) + pnl
             if trade_id:
                 key = f"id:{trade_id}"
-                mapping[key] = mapping.get(key, 0.0) + pnl
+                mapping[key] = mapping.get(key, ZERO) + pnl
     return mapping
 
 
-def prices_from_snapshot(snapshot: dict[str, Any] | None) -> dict[str, float]:
-    """Converte o snapshot da conta em preços por símbolo (BTC -> BTCUSDT)."""
+def prices_from_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Decimal]:
+    """Converte o snapshot da conta em preços por símbolo (BTC -> BTCUSDT).
+
+    Preço é dinheiro: devolve Decimal.
+    """
     if not snapshot:
         return {}
-    prices: dict[str, float] = {}
+    prices: dict[str, Decimal] = {}
     for asset, balance in snapshot.get("balances", {}).items():
-        price = float(balance.get("price_usdt", 0.0) or 0.0)
+        price = to_money(balance.get("price_usdt", 0.0) or 0.0)
         if price > 0:
             prices[f"{str(asset).upper()}USDT"] = price
     return prices

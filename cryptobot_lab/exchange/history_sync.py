@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from cryptobot_lab.data.database import Database, Trade
 from cryptobot_lab.exchange.futures_client import BinanceFuturesClient
+from cryptobot_lab.money import ZERO, to_money
 
 # Pares consultados mesmo quando o ativo não está mais na carteira,
 # para recuperar ordens antigas que já foram fechadas.
@@ -95,7 +96,7 @@ def _to_futures_trade(order: dict[str, Any], environment: str) -> Trade:
             timestamp / 1000, tz=timezone.utc
         ).isoformat(timespec="seconds")
     side = str(order.get("side", "buy") or "buy").lower()
-    fee = float(order.get("fee_quote", 0.0) or 0.0)
+    fee = to_money(order.get("fee_quote", 0) or 0)
     order_id = str(order.get("order_id", ""))
     position_side = str(order.get("position_side", "") or "").upper()
     if position_side == "LONG":
@@ -110,7 +111,7 @@ def _to_futures_trade(order: dict[str, Any], environment: str) -> Trade:
         "source": "binance",
         "product": "usdm_futures",
         "order_id": order_id,
-        "quote_qty": float(order.get("quote_qty", 0.0) or 0.0),
+        "quote_qty": to_money(order.get("quote_qty", 0) or 0),
         "is_maker": bool(order.get("is_maker", False)),
         "position_side": position_side,
     }
@@ -126,10 +127,10 @@ def _to_futures_trade(order: dict[str, Any], environment: str) -> Trade:
         symbol=str(order.get("symbol", "")).upper(),
         side=side,
         quantity=float(order.get("quantity", 0.0) or 0.0),
-        price=float(order.get("price", 0.0) or 0.0),
+        price=to_money(order.get("price", 0) or 0),
         fee=fee,
-        spread_cost=0.0,
-        slippage_cost=0.0,
+        spread_cost=ZERO,
+        slippage_cost=ZERO,
         total_cost=fee,
         is_entry=is_entry,
         executed_at=executed_at,

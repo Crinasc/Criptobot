@@ -53,6 +53,7 @@ class CloseTrendTrailTests(unittest.TestCase):
     # ---------- aquecimento ----------
     def _feed_htf(self, direction, count=120, start_index=0, start_close=50000.0):
         """Alimenta candles de 15m; devolve (último ts, último close)."""
+        start_close = float(start_close)
         step = 20.0 if direction == "up" else -20.0
         for index in range(count):
             close = start_close + index * step
@@ -71,6 +72,7 @@ class CloseTrendTrailTests(unittest.TestCase):
 
     def _feed_5m(self, direction, count=120, start_index=0, start_close=50000.0):
         """Alimenta candles de 5m; devolve (último ts, último close)."""
+        start_close = float(start_close)
         step = 10.0 if direction == "up" else -10.0
         for index in range(count):
             close = start_close + index * step
@@ -138,6 +140,7 @@ class CloseTrendTrailTests(unittest.TestCase):
         return _candle(timestamp, close, step=20.0, bearish=True)
 
     def _flip_and_close(self, reverse_side, start_close_5m):
+        start_close_5m = float(start_close_5m)
         """Vira o 15m e alimenta 5m até o primeiro CLOSE; devolve o sinal.
 
         O 15m é virado primeiro (sem passar pelo 5m, então nenhum CLOSE
@@ -289,7 +292,7 @@ class CloseTrendTrailTests(unittest.TestCase):
 
     def test_close_without_reverse_metadata_closes_only(self):
         position = self._open_long()
-        signal = Signal(SignalType.CLOSE, position.entry_price + 10.0)
+        signal = Signal(SignalType.CLOSE, float(position.entry_price) + 10.0)
         result = self.engine.execute_decision("trend_trail", "BTCUSDT", signal)
         self.assertTrue(result.success, result.message)
         self.assertIsNone(self.db.get_open_position("trend_trail"))

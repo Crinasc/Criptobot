@@ -13,6 +13,7 @@ from binance.client import Client
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 
 from cryptobot_lab.data.database import Settings
+from cryptobot_lab.money import EIGHT_DP, ZERO, quantize_money, to_money
 
 
 # A Binance aceita no máximo 60000 ms para tolerar oscilações do relógio local.
@@ -224,8 +225,8 @@ class BinanceFuturesClient:
                     return {
                         "success": True,
                         "data": {
-                            "free": float(item.get("availableBalance", 0.0)),
-                            "total": float(item.get("balance", 0.0)),
+                            "free": to_money(item.get("availableBalance", 0)),
+                            "total": to_money(item.get("balance", 0)),
                         },
                     }
             return {"success": False, "message": f"Ativo {asset} não encontrado na conta Futures."}
@@ -250,16 +251,16 @@ class BinanceFuturesClient:
         except Exception as exc:
             return self._error_result(exc, "consultar saldo da conta Futures")
         try:
-            total_wallet = float(account.get("totalWalletBalance", 0.0) or 0.0)
-            unrealized = float(account.get("totalUnrealizedProfit", 0.0) or 0.0)
-            total_margin = float(account.get("totalMarginBalance", 0.0) or 0.0)
-            available = float(account.get("availableBalance", 0.0) or 0.0)
+            total_wallet = to_money(account.get("totalWalletBalance", 0) or 0)
+            unrealized = to_money(account.get("totalUnrealizedProfit", 0) or 0)
+            total_margin = to_money(account.get("totalMarginBalance", 0) or 0)
+            available = to_money(account.get("availableBalance", 0) or 0)
         except (TypeError, ValueError):
             return {"success": False, "message": "Resposta inesperada da Binance Futures."}
         if total_margin <= 0:
             # Sem totalMarginBalance na resposta, usa carteira + P&L aberto.
             total_margin = total_wallet + unrealized
-        invested = max(0.0, total_margin - available)
+        invested = max(ZERO, total_margin - available)
 
         positions: list[dict[str, Any]] = []
         try:
@@ -277,12 +278,12 @@ class BinanceFuturesClient:
                 if amount == 0:
                     continue
                 try:
-                    entry = float(item.get("entryPrice", 0) or 0)
-                    mark = float(item.get("markPrice", 0) or 0)
-                    position_unrealized = float(
+                    entry = to_money(item.get("entryPrice", 0) or 0)
+                    mark = to_money(item.get("markPrice", 0) or 0)
+                    position_unrealized = to_money(
                         item.get("unRealizedProfit", 0) or 0
                     )
-                    margin = float(item.get("initialMargin", 0) or 0)
+                    margin = to_money(item.get("initialMargin", 0) or 0)
                 except (TypeError, ValueError):
                     continue
                 positions.append(
@@ -309,11 +310,11 @@ class BinanceFuturesClient:
                         "value_usdt": total_margin,
                     }
                 },
-                "total_usdt": round(total_margin, 8),
-                "available_usdt": round(available, 8),
-                "cash_usdt": round(available, 8),
-                "invested_usdt": round(invested, 8),
-                "unrealized_profit_usdt": round(unrealized, 8),
+                "total_usdt": quantize_money(total_margin, EIGHT_DP),
+                "available_usdt": quantize_money(available, EIGHT_DP),
+                "cash_usdt": quantize_money(available, EIGHT_DP),
+                "invested_usdt": quantize_money(invested, EIGHT_DP),
+                "unrealized_profit_usdt": quantize_money(unrealized, EIGHT_DP),
                 "positions": positions,
                 "open_positions": len(positions),
             },
@@ -441,18 +442,18 @@ class BinanceFuturesClient:
                 order_id = str(fill.get("orderId") or "")
                 if not order_id:
                     continue
-                price = float(fill.get("price", 0) or 0)
+                price = to_money(fill.get("price", 0) or 0)
                 quantity = float(fill.get("qty", 0) or 0)
-                quote_qty = float(fill.get("quoteQty", 0) or 0)
+                quote_qty = to_money(fill.get("quoteQty", 0) or 0)
                 commission = float(fill.get("commission", 0) or 0)
                 commission_asset = str(fill.get("commissionAsset", "") or "")
                 timestamp = int(fill.get("time", 0) or 0)
 
-                fee_quote = 0.0
+                fee_quote = ZERO
                 if commission_asset == quote_asset:
-                    fee_quote = commission
+                    fee_quote = to_money(commission)
                 elif commission_asset == base_asset:
-                    fee_quote = commission * price
+                    fee_quote = to_money(commission) * price
 
                 order = orders.get(order_id)
                 if order is None:
@@ -461,8 +462,8 @@ class BinanceFuturesClient:
                         "symbol": symbol.upper(),
                         "side": str(fill.get("side", "")).lower(),
                         "quantity": 0.0,
-                        "quote_qty": 0.0,
-                        "fee_quote": 0.0,
+                        "quote_qty": ZERO,
+                        "fee_quote": ZERO,
                         "time": 0,
                         "is_maker": bool(fill.get("maker", False)),
                         "position_side": str(fill.get("positionSide", "") or "").upper(),
@@ -484,7 +485,7 @@ class BinanceFuturesClient:
         for order in orders.values():
             if order["quantity"] <= 0:
                 continue
-            order["price"] = order["quote_qty"] / order["quantity"]
+            order["price"] = to_money(order["quote_qty"]) / to_money(order["quantity"])
             result.append(order)
         result.sort(key=lambda item: item["time"])
         return {"success": True, "data": result}
@@ -717,17 +718,22 @@ class BinanceFuturesClient:
     def parse_order_fill(
         order: dict[str, Any], base_asset: str = "", quote_asset: str = "USDT"
     ) -> dict[str, Any]:
-        """Extrai quantidade, preço médio e comissão em USDT da resposta."""
-        executed_qty = float(order.get("executedQty", 0.0) or 0.0)
-        avg_price = float(order.get("avgPrice", 0.0) or 0.0)
+        """Extrai quantidade, preço médio e comissão em USDT da resposta.
+
+        Dinheiro em Decimal (Lote 9 — Decisão 4): o texto que a Binance
+        devolve (ex.: ``"50000.00"``) vira Decimal direto, sem passar
+        por float. A quantidade executada continua float.
+        """
+        executed_qty = float(order.get("executedQty", 0) or 0)
+        avg_price = to_money(order.get("avgPrice", 0) or 0)
         if avg_price <= 0 and executed_qty > 0:
-            cum_quote = float(order.get("cumQuote", 0.0) or 0.0)
+            cum_quote = to_money(order.get("cumQuote", 0) or 0)
             if cum_quote > 0:
-                avg_price = cum_quote / executed_qty
-        fee_quote = 0.0
-        base_commission = 0.0
+                avg_price = cum_quote / to_money(executed_qty)
+        fee_quote = ZERO
+        base_commission = ZERO
         for fill in order.get("fills", []) or []:
-            commission = float(fill.get("commission", 0.0) or 0.0)
+            commission = to_money(fill.get("commission", 0) or 0)
             asset = str(fill.get("commissionAsset", ""))
             if asset == quote_asset:
                 fee_quote += commission
@@ -740,7 +746,7 @@ class BinanceFuturesClient:
             "client_order_id": str(order.get("clientOrderId", "")),
             "executed_qty": executed_qty,
             "avg_price": avg_price,
-            "quote_qty": float(order.get("cumQuote", 0.0) or 0.0),
+            "quote_qty": to_money(order.get("cumQuote", 0) or 0),
             "fee_quote": fee_quote,
             "base_commission": base_commission,
             "transact_time": order.get("updateTime") or order.get("time"),
