@@ -1,6 +1,13 @@
-"""Conversão de trades reais do banco para as tabelas/gráficos da interface."""
+"""Conversão de trades reais do banco para as tabelas/gráficos da interface.
+
+Dinheiro em Decimal (Lote 9 — Decisão 4): P&L, taxas e totais são
+Decimal; quantidades continuam float e só viram Decimal na
+multiplicação pelo preço. A formatação (``format_price``) aceita
+Decimal e mostra 2 casas, como antes.
+"""
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from cryptobot_lab.data.account_analytics import (
     holdings_from_snapshot,
@@ -11,6 +18,7 @@ from cryptobot_lab.data.account_analytics import (
 from cryptobot_lab.exchange.auto_sync import preferred_snapshot
 from cryptobot_lab.data.database import Database
 from cryptobot_lab.core.engine import remaining_entry_cost
+from cryptobot_lab.money import FOUR_DP, ZERO, quantize_money, to_money
 
 
 def format_pair(symbol: str) -> str:
@@ -19,8 +27,8 @@ def format_pair(symbol: str) -> str:
     return symbol.upper()
 
 
-def format_price(value: float) -> str:
-    return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+def format_price(value) -> str:
+    return f"{to_money(value):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def format_quantity(value: float, symbol: str) -> str:
@@ -42,44 +50,52 @@ def parse_time(value: str) -> datetime:
 def _trade_realized_pnl(
     trade,
     position,
-    entry_fee_total: float = 0.0,
-    entry_qty_total: float = 0.0,
-) -> float:
-    """P&L realizado de um trade de fechamento (long ou short), já com taxas."""
+    entry_fee_total=ZERO,
+    entry_qty_total=ZERO,
+) -> Decimal:
+    """P&L realizado de um trade de fechamento (long ou short), já com taxas.
+
+    Mesma fórmula de ``daily_loss._trade_realized_pnl``. Tudo Decimal;
+    a quantidade vira Decimal só para a proporção.
+    """
     if trade.is_entry:
-        return 0.0
-    avg_entry = position.avg_entry_price if position else trade.price
+        return ZERO
+    avg_entry = to_money(position.avg_entry_price) if position else to_money(trade.price)
     pos_side = position.side if position else ("long" if trade.side == "sell" else "short")
+    qty = to_money(trade.quantity)
     if pos_side == "short":
-        gross = (avg_entry - trade.price) * trade.quantity
+        gross = (avg_entry - to_money(trade.price)) * qty
     else:
-        gross = (trade.price - avg_entry) * trade.quantity
-    entry_fee_share = 0.0
+        gross = (to_money(trade.price) - avg_entry) * qty
+    entry_fee_share = ZERO
+    entry_qty_total = to_money(entry_qty_total)
     if entry_qty_total > 0:
-        entry_fee_share = entry_fee_total * min(1.0, trade.quantity / entry_qty_total)
-    exit_cost = float(trade.total_cost or trade.fee or 0.0)
+        entry_fee_share = to_money(entry_fee_total) * min(
+            Decimal(1), qty / entry_qty_total
+        )
+    exit_cost = to_money(trade.total_cost or trade.fee or 0)
     return gross - exit_cost - entry_fee_share
 
 
 def _entry_fee_totals_from_trades(
     trades,
-) -> tuple[dict[int, float], dict[int, float]]:
+) -> tuple[dict[int, Decimal], dict[int, Decimal]]:
     """Taxa e quantidade de entrada acumuladas por posição, de trades já lidos."""
-    fees: dict[int, float] = {}
-    quantities: dict[int, float] = {}
+    fees: dict[int, Decimal] = {}
+    quantities: dict[int, Decimal] = {}
     for trade in trades:
         if not trade.is_entry or trade.position_id <= 0:
             continue
-        fees[trade.position_id] = fees.get(trade.position_id, 0.0) + float(
-            trade.total_cost or trade.fee or 0.0
+        fees[trade.position_id] = fees.get(trade.position_id, ZERO) + to_money(
+            trade.total_cost or trade.fee or 0
         )
         quantities[trade.position_id] = (
-            quantities.get(trade.position_id, 0.0) + float(trade.quantity)
+            quantities.get(trade.position_id, ZERO) + to_money(trade.quantity)
         )
     return fees, quantities
 
 
-def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, float]]:
+def _entry_fee_totals(database: Database) -> tuple[dict[int, Decimal], dict[int, Decimal]]:
     """Taxa e quantidade de entrada acumuladas por posição."""
     return _entry_fee_totals_from_trades(database.get_all_trades(limit=10000))
 
@@ -111,7 +127,7 @@ class DashboardCache:
             self._trades = self._database.get_all_trades(limit=10000)
         return self._trades[:limit]
 
-    def entry_fee_totals(self) -> tuple[dict[int, float], dict[int, float]]:
+    def entry_fee_totals(self) -> tuple[dict[int, Decimal], dict[int, Decimal]]:
         """Taxa e quantidade de entrada por posição, calculadas uma só vez."""
         if self._entry_fees is None:
             self._entry_fees = _entry_fee_totals_from_trades(self.trades(10000))
@@ -194,8 +210,8 @@ def load_transaction_rows(
             if trade.side == "sell":
                 # Venda importada: pode ter fechado um long (realizado) ou
                 # aberto um short (não realizado) — ou um pouco dos dois.
-                realized_part = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
-                unrealized_part = float(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                realized_part = to_money(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0)) or 0)
+                unrealized_part = to_money(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0)) or 0)
                 has_realized = key in pnl_map or f"id:{trade.id}" in pnl_map
                 has_unrealized = key in upnl_map or f"id:{trade.id}" in upnl_map
                 if has_realized or has_unrealized:
@@ -203,11 +219,11 @@ def load_transaction_rows(
                     if has_unrealized:
                         current_or_exit = float(all_prices.get(str(trade.symbol).upper(), trade.price) or trade.price)
                 else:
-                    pnl = 0.0
+                    pnl = ZERO
                     pnl_known = False
             else:
-                realized_part = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
-                unrealized_part = float(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                realized_part = to_money(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0)) or 0)
+                unrealized_part = to_money(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0)) or 0)
                 has_realized = key in pnl_map or f"id:{trade.id}" in pnl_map
                 has_unrealized = key in upnl_map or f"id:{trade.id}" in upnl_map
                 if has_realized or has_unrealized:
@@ -215,34 +231,34 @@ def load_transaction_rows(
                     if has_unrealized:
                         current_or_exit = float(all_prices.get(str(trade.symbol).upper(), trade.price) or trade.price)
                 else:
-                    pnl = 0.0
+                    pnl = ZERO
                     pnl_known = False
         elif trade.is_entry:
             entry_value = trade.price
             current_or_exit = current_price
             if is_open and current_price:
-                total_entry_quantity = entry_quantities.get(
-                    trade.position_id, trade.quantity
+                total_entry_quantity = to_money(
+                    entry_quantities.get(trade.position_id, trade.quantity)
                 )
                 open_fraction = (
-                    min(1.0, position.quantity / total_entry_quantity)
+                    min(Decimal(1), to_money(position.quantity) / total_entry_quantity)
                     if total_entry_quantity > 0
-                    else 1.0
+                    else Decimal(1)
                 )
-                open_quantity = trade.quantity * open_fraction
+                open_quantity = to_money(trade.quantity) * open_fraction
                 entry_cost_share = (
-                    entry_fees.get(trade.position_id, 0.0)
-                    * (trade.quantity / total_entry_quantity)
+                    entry_fees.get(trade.position_id, ZERO)
+                    * (to_money(trade.quantity) / total_entry_quantity)
                     * open_fraction
                     if total_entry_quantity > 0
-                    else float(trade.total_cost or trade.fee or 0.0)
+                    else to_money(trade.total_cost or trade.fee or 0)
                 )
                 if pos_side == "short":
-                    pnl = (trade.price - current_price) * open_quantity - entry_cost_share
+                    pnl = (to_money(trade.price) - to_money(current_price)) * open_quantity - entry_cost_share
                 else:
-                    pnl = (current_price - trade.price) * open_quantity - entry_cost_share
+                    pnl = (to_money(current_price) - to_money(trade.price)) * open_quantity - entry_cost_share
             else:
-                pnl = 0.0
+                pnl = ZERO
         else:
             entry_value = avg_entry
             current_or_exit = trade.price
@@ -255,7 +271,7 @@ def load_transaction_rows(
 
         executed = parse_time(trade.executed_at)
         local = executed.astimezone()
-        total_usdt = trade.price * trade.quantity
+        total_usdt = to_money(trade.price) * to_money(trade.quantity)
 
         rows.append(
             {
@@ -283,8 +299,8 @@ def load_transaction_rows(
 
 def realized_pnl_today(
     database: Database, limit: int = 500, cache: "DashboardCache | None" = None
-) -> float:
-    """P&L realizado hoje (trades de fechamento no dia local)."""
+) -> Decimal:
+    """P&L realizado hoje (trades de fechamento no dia local, Decimal)."""
     today = datetime.now().astimezone().date()
     positions = {
         position.id: position
@@ -293,7 +309,7 @@ def realized_pnl_today(
     entry_fees, entry_quantities = (
         cache.entry_fee_totals() if cache is not None else _entry_fee_totals(database)
     )
-    total = 0.0
+    total = ZERO
     for trade in (
         cache.trades(limit) if cache is not None else database.get_all_trades(limit=limit)
     ):
@@ -308,7 +324,7 @@ def realized_pnl_today(
             entry_fees.get(trade.position_id, 0.0),
             entry_quantities.get(trade.position_id, 0.0),
         )
-    return round(total, 4)
+    return quantize_money(total, FOUR_DP)
 
 
 def realized_pnl_series(
@@ -328,7 +344,7 @@ def realized_pnl_series(
     )
 
     points: list[dict] = []
-    cumulative = 0.0
+    cumulative = ZERO
     for trade in trades:
         if trade.is_entry or trade.position_id <= 0:
             continue
@@ -341,14 +357,14 @@ def realized_pnl_series(
         points.append(
             {
                 "time": parse_time(trade.executed_at),
-                "value": round(cumulative, 4),
+                "value": quantize_money(cumulative, FOUR_DP),
             }
         )
 
     if points:
         points.insert(
             0,
-            {"time": points[0]["time"] - timedelta(minutes=1), "value": 0.0},
+            {"time": points[0]["time"] - timedelta(minutes=1), "value": ZERO},
         )
 
     return points

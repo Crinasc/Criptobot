@@ -16,6 +16,7 @@ from typing import Optional
 from cryptobot_lab.data.database import Database, Position
 from cryptobot_lab.core.engine import ExecutionEngine
 from cryptobot_lab.core.indicators import Candle, Indicators
+from cryptobot_lab.money import to_money
 
 logger = logging.getLogger(__name__)
 
@@ -221,8 +222,15 @@ class StrategyBase(ABC):
 
     # ---------- risco ----------
     def _trading_equity(self) -> float:
+        """Patrimônio disponível para dimensionar a posição (float).
+
+        O dimensionamento é decisão de QUANTIDADE, não contabilidade:
+        o patrimônio em Decimal vira float aqui, na fronteira, e o
+        tamanho da ordem continua sendo arredondado com Decimal
+        (``_sized_quantity``). Nenhum dinheiro é guardado como float.
+        """
         wallet = self.db.load_wallet()
-        return max(0.0, wallet.available_balance + wallet.invested_capital)
+        return float(max(0, wallet.available_balance + wallet.invested_capital))
 
     def _sized_quantity(
         self, entry_price: float, stop_price: float, side: str = "long"
@@ -245,7 +253,7 @@ class StrategyBase(ABC):
 
         qty_by_risk = equity * (risk_pct / 100.0) / stop_distance
         qty_by_cap = equity * (max_pct / 100.0) / entry_price
-        qty_by_cash = max(0.0, wallet.available_balance) / entry_price
+        qty_by_cash = max(0.0, float(wallet.available_balance)) / entry_price
         qty = min(qty_by_risk, qty_by_cap, qty_by_cash)
         if qty <= 0:
             return 0.0
@@ -345,7 +353,11 @@ class StrategyBase(ABC):
             updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
             if updated is not None:
                 self.position = updated
-                return updated.stop_price == new_stop
+                # O stop gravado é Decimal (Lote 9 — Decisão 4) e o
+                # new_stop é float: comparar Decimal com float dá falso
+                # para dízimas (Decimal("1.1") != 1.1), então compara
+                # Decimal com Decimal, com a mesma conversão do banco.
+                return updated.stop_price == to_money(new_stop)
         return False
 
     def _trail_stop_short(
@@ -365,7 +377,9 @@ class StrategyBase(ABC):
             updated = self.engine.update_trailing_stop(self.strategy_id, new_stop)
             if updated is not None:
                 self.position = updated
-                return updated.stop_price == new_stop
+                # Ver _trail_stop: o stop gravado é Decimal e o new_stop
+                # é float — a comparação tem que ser Decimal com Decimal.
+                return updated.stop_price == to_money(new_stop)
         return False
 
 

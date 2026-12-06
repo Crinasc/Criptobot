@@ -6,8 +6,11 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Iterator
+
+from cryptobot_lab.money import ZERO, money_str, to_money
 
 logger = logging.getLogger(__name__)
 
@@ -121,14 +124,30 @@ class Settings:
 
 @dataclass(frozen=True)
 class SimulatedWallet:
-    """Carteira simulada independente da Binance."""
-    initial_capital: float = 10000.0
-    available_balance: float = 10000.0
-    invested_capital: float = 0.0
-    total_equity: float = 10000.0
-    realized_pnl: float = 0.0
-    unrealized_pnl: float = 0.0
+    """Carteira simulada independente da Binance.
+
+    Dinheiro em Decimal (Lote 9 — Decisão 4): os campos de dinheiro
+    aceitam float na construção (testes, código antigo) e viram Decimal
+    no ``__post_init__`` — a carteira nunca guarda float.
+    """
+    initial_capital: Decimal = Decimal("10000")
+    available_balance: Decimal = Decimal("10000")
+    invested_capital: Decimal = Decimal("0")
+    total_equity: Decimal = Decimal("10000")
+    realized_pnl: Decimal = Decimal("0")
+    unrealized_pnl: Decimal = Decimal("0")
     updated_at: str = ""
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "initial_capital",
+            "available_balance",
+            "invested_capital",
+            "total_equity",
+            "realized_pnl",
+            "unrealized_pnl",
+        ):
+            object.__setattr__(self, field_name, to_money(getattr(self, field_name)))
 
     def validate(self) -> None:
         if self.initial_capital < 0:
@@ -141,23 +160,40 @@ class SimulatedWallet:
 
 @dataclass(frozen=True)
 class Position:
-    """Posição aberta simulada."""
+    """Posição aberta simulada.
+
+    Dinheiro em Decimal (Lote 9 — Decisão 4): preços, stop, P&L e taxas
+    são Decimal; a QUANTIDADE continua float (não é dinheiro — ver
+    ``cryptobot_lab/money.py``). Floats na construção viram Decimal no
+    ``__post_init__``.
+    """
     id: int = 0
     symbol: str = "BTCUSDT"
     side: str = "long"  # "long" ou "short"
     quantity: float = 0.0
-    entry_price: float = 0.0
-    avg_entry_price: float = 0.0
-    current_price: float = 0.0
-    stop_price: float = 0.0
+    entry_price: Decimal = Decimal("0")
+    avg_entry_price: Decimal = Decimal("0")
+    current_price: Decimal = Decimal("0")
+    stop_price: Decimal = Decimal("0")
     strategy_id: str = ""
     status: str = "open"  # "open", "closed", "stopped"
     opened_at: str = ""
     closed_at: str = ""
-    realized_pnl: float = 0.0
-    fees_paid: float = 0.0
+    realized_pnl: Decimal = Decimal("0")
+    fees_paid: Decimal = Decimal("0")
     # ID da ordem STOP_MARKET (algo) que protege a posição no Futures.
     exchange_stop_id: str = ""
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "entry_price",
+            "avg_entry_price",
+            "current_price",
+            "stop_price",
+            "realized_pnl",
+            "fees_paid",
+        ):
+            object.__setattr__(self, field_name, to_money(getattr(self, field_name)))
 
     def validate(self) -> None:
         if self.side not in ("long", "short"):
@@ -170,23 +206,32 @@ class Position:
 
 @dataclass(frozen=True)
 class Trade:
-    """Operação simulada executada."""
+    """Operação simulada executada.
+
+    Dinheiro em Decimal (Lote 9 — Decisão 4): preço, taxa, spread,
+    slippage e custo total são Decimal; a QUANTIDADE continua float.
+    Floats na construção viram Decimal no ``__post_init__``.
+    """
     id: int = 0
     position_id: int = 0
     symbol: str = "BTCUSDT"
     side: str = "buy"  # "buy" ou "sell"
     quantity: float = 0.0
-    price: float = 0.0
-    fee: float = 0.0
-    spread_cost: float = 0.0
-    slippage_cost: float = 0.0
-    total_cost: float = 0.0
+    price: Decimal = Decimal("0")
+    fee: Decimal = Decimal("0")
+    spread_cost: Decimal = Decimal("0")
+    slippage_cost: Decimal = Decimal("0")
+    total_cost: Decimal = Decimal("0")
     is_entry: bool = True  # True = entrada, False = saída
     executed_at: str = ""
     strategy_id: str = ""
     cost_breakdown: str = ""  # JSON string
     # ID da ordem na Binance (quando o trade veio de uma execução/importação real).
     exchange_order_id: str = ""
+
+    def __post_init__(self) -> None:
+        for field_name in ("price", "fee", "spread_cost", "slippage_cost", "total_cost"):
+            object.__setattr__(self, field_name, to_money(getattr(self, field_name)))
 
     def validate(self) -> None:
         if self.side not in ("buy", "sell"):
@@ -332,37 +377,41 @@ class Database:
                 )
             """)
 
-            # Carteira simulada
+            # Carteira simulada. Dinheiro em TEXT (Lote 9 — Decisão 4):
+            # banco novo já nasce guardando Decimal como texto, sem
+            # passar por REAL. Banco antigo (colunas REAL) continua
+            # carregando — a leitura converte número ou texto em Decimal.
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS simulated_wallet (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                    initial_capital REAL NOT NULL DEFAULT 10000.0,
-                    available_balance REAL NOT NULL DEFAULT 10000.0,
-                    invested_capital REAL NOT NULL DEFAULT 0.0,
-                    total_equity REAL NOT NULL DEFAULT 10000.0,
-                    realized_pnl REAL NOT NULL DEFAULT 0.0,
-                    unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+                    initial_capital TEXT NOT NULL DEFAULT '10000',
+                    available_balance TEXT NOT NULL DEFAULT '10000',
+                    invested_capital TEXT NOT NULL DEFAULT '0',
+                    total_equity TEXT NOT NULL DEFAULT '10000',
+                    realized_pnl TEXT NOT NULL DEFAULT '0',
+                    unrealized_pnl TEXT NOT NULL DEFAULT '0',
                     updated_at TEXT NOT NULL DEFAULT ''
                 )
             """)
 
-            # Posições abertas/fechadas
+            # Posições abertas/fechadas. Dinheiro em TEXT (preços, stop,
+            # P&L, taxas); quantidade continua REAL (não é dinheiro).
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS positions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     symbol TEXT NOT NULL DEFAULT 'BTCUSDT',
                     side TEXT NOT NULL DEFAULT 'long',
                     quantity REAL NOT NULL DEFAULT 0.0,
-                    entry_price REAL NOT NULL DEFAULT 0.0,
-                    avg_entry_price REAL NOT NULL DEFAULT 0.0,
-                    current_price REAL NOT NULL DEFAULT 0.0,
-                    stop_price REAL NOT NULL DEFAULT 0.0,
+                    entry_price TEXT NOT NULL DEFAULT '0',
+                    avg_entry_price TEXT NOT NULL DEFAULT '0',
+                    current_price TEXT NOT NULL DEFAULT '0',
+                    stop_price TEXT NOT NULL DEFAULT '0',
                     strategy_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'open',
                     opened_at TEXT NOT NULL DEFAULT '',
                     closed_at TEXT NOT NULL DEFAULT '',
-                    realized_pnl REAL NOT NULL DEFAULT 0.0,
-                    fees_paid REAL NOT NULL DEFAULT 0.0,
+                    realized_pnl TEXT NOT NULL DEFAULT '0',
+                    fees_paid TEXT NOT NULL DEFAULT '0',
                     exchange_stop_id TEXT NOT NULL DEFAULT ''
                 )
             """)
@@ -420,7 +469,8 @@ class Database:
                     logger.warning(message)
                     self._event(connection, "Sistema", message)
 
-            # Histórico de trades
+            # Histórico de trades. Dinheiro em TEXT (preço, taxas);
+            # quantidade continua REAL (não é dinheiro).
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS trades (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -428,11 +478,11 @@ class Database:
                     symbol TEXT NOT NULL DEFAULT 'BTCUSDT',
                     side TEXT NOT NULL DEFAULT 'buy',
                     quantity REAL NOT NULL DEFAULT 0.0,
-                    price REAL NOT NULL DEFAULT 0.0,
-                    fee REAL NOT NULL DEFAULT 0.0,
-                    spread_cost REAL NOT NULL DEFAULT 0.0,
-                    slippage_cost REAL NOT NULL DEFAULT 0.0,
-                    total_cost REAL NOT NULL DEFAULT 0.0,
+                    price TEXT NOT NULL DEFAULT '0',
+                    fee TEXT NOT NULL DEFAULT '0',
+                    spread_cost TEXT NOT NULL DEFAULT '0',
+                    slippage_cost TEXT NOT NULL DEFAULT '0',
+                    total_cost TEXT NOT NULL DEFAULT '0',
                     is_entry INTEGER NOT NULL DEFAULT 1,
                     executed_at TEXT NOT NULL DEFAULT '',
                     strategy_id TEXT NOT NULL DEFAULT '',
@@ -471,7 +521,7 @@ class Database:
             result = connection.execute(
                 """INSERT OR IGNORE INTO simulated_wallet
                    (id, initial_capital, available_balance, invested_capital, total_equity, realized_pnl, unrealized_pnl, updated_at)
-                   VALUES (1, 10000.0, 10000.0, 0.0, 10000.0, 0.0, 0.0, '')"""
+                   VALUES (1, '10000', '10000', '0', '10000', '0', '0', '')"""
             )
             if result.rowcount:
                 self._event(connection, "Sistema", "Carteira simulada inicializada com 10000 USDT.")
@@ -742,13 +792,15 @@ class Database:
         if row is None:
             raise RuntimeError("Carteira simulada não inicializada.")
         keys = set(row.keys())
+        # Dinheiro em Decimal: a coluna pode ser TEXT (banco novo) ou
+        # REAL (banco antigo) — to_money aceita os dois na leitura.
         wallet = SimulatedWallet(
-            initial_capital=row["initial_capital"] if "initial_capital" in keys else 10000.0,
-            available_balance=row["available_balance"] if "available_balance" in keys else 10000.0,
-            invested_capital=row["invested_capital"] if "invested_capital" in keys else 0.0,
-            total_equity=row["total_equity"] if "total_equity" in keys else 10000.0,
-            realized_pnl=row["realized_pnl"] if "realized_pnl" in keys else 0.0,
-            unrealized_pnl=row["unrealized_pnl"] if "unrealized_pnl" in keys else 0.0,
+            initial_capital=to_money(row["initial_capital"]) if "initial_capital" in keys else Decimal("10000"),
+            available_balance=to_money(row["available_balance"]) if "available_balance" in keys else Decimal("10000"),
+            invested_capital=to_money(row["invested_capital"]) if "invested_capital" in keys else ZERO,
+            total_equity=to_money(row["total_equity"]) if "total_equity" in keys else Decimal("10000"),
+            realized_pnl=to_money(row["realized_pnl"]) if "realized_pnl" in keys else ZERO,
+            unrealized_pnl=to_money(row["unrealized_pnl"]) if "unrealized_pnl" in keys else ZERO,
             updated_at=row["updated_at"] if "updated_at" in keys else "",
         )
         wallet.validate()
@@ -769,27 +821,28 @@ class Database:
                        updated_at = ?
                    WHERE id = 1""",
                 (
-                    wallet.initial_capital,
-                    wallet.available_balance,
-                    wallet.invested_capital,
-                    wallet.total_equity,
-                    wallet.realized_pnl,
-                    wallet.unrealized_pnl,
+                    money_str(wallet.initial_capital),
+                    money_str(wallet.available_balance),
+                    money_str(wallet.invested_capital),
+                    money_str(wallet.total_equity),
+                    money_str(wallet.realized_pnl),
+                    money_str(wallet.unrealized_pnl),
                     now,
                 ),
             )
             if record_event:
                 self._event(connection, "Carteira", "Carteira simulada atualizada.")
 
-    def reset_wallet(self, initial_capital: float = 10000.0) -> SimulatedWallet:
+    def reset_wallet(self, initial_capital=Decimal("10000")) -> SimulatedWallet:
         """Reseta a carteira para capital inicial."""
+        initial_capital = to_money(initial_capital)
         wallet = SimulatedWallet(
             initial_capital=initial_capital,
             available_balance=initial_capital,
-            invested_capital=0.0,
+            invested_capital=ZERO,
             total_equity=initial_capital,
-            realized_pnl=0.0,
-            unrealized_pnl=0.0,
+            realized_pnl=ZERO,
+            unrealized_pnl=ZERO,
             updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
         self.save_wallet(wallet)
@@ -811,16 +864,16 @@ class Database:
                         position.symbol,
                         position.side,
                         position.quantity,
-                        position.entry_price,
-                        position.avg_entry_price,
-                        position.current_price,
-                        position.stop_price,
+                        money_str(position.entry_price),
+                        money_str(position.avg_entry_price),
+                        money_str(position.current_price),
+                        money_str(position.stop_price),
                         position.strategy_id,
                         position.status,
                         now,
                         position.closed_at,
-                        position.realized_pnl,
-                        position.fees_paid,
+                        money_str(position.realized_pnl),
+                        money_str(position.fees_paid),
                         position.exchange_stop_id,
                     ),
                 )
@@ -860,16 +913,16 @@ class Database:
                     position.symbol,
                     position.side,
                     position.quantity,
-                    position.entry_price,
-                    position.avg_entry_price,
-                    position.current_price,
-                    position.stop_price,
+                    money_str(position.entry_price),
+                    money_str(position.avg_entry_price),
+                    money_str(position.current_price),
+                    money_str(position.stop_price),
                     position.strategy_id,
                     position.status,
                     position.opened_at,
                     position.closed_at,
-                    position.realized_pnl,
-                    position.fees_paid,
+                    money_str(position.realized_pnl),
+                    money_str(position.fees_paid),
                     position.exchange_stop_id,
                     position.id,
                 ),
@@ -885,16 +938,17 @@ class Database:
             symbol=row["symbol"],
             side=row["side"],
             quantity=row["quantity"],
-            entry_price=row["entry_price"],
-            avg_entry_price=row["avg_entry_price"],
-            current_price=row["current_price"],
-            stop_price=row["stop_price"],
+            # TEXT (banco novo) ou REAL (banco antigo): to_money aceita os dois.
+            entry_price=to_money(row["entry_price"]),
+            avg_entry_price=to_money(row["avg_entry_price"]),
+            current_price=to_money(row["current_price"]),
+            stop_price=to_money(row["stop_price"]),
             strategy_id=row["strategy_id"],
             status=row["status"],
             opened_at=row["opened_at"],
             closed_at=row["closed_at"],
-            realized_pnl=row["realized_pnl"],
-            fees_paid=row["fees_paid"],
+            realized_pnl=to_money(row["realized_pnl"]),
+            fees_paid=to_money(row["fees_paid"]),
             exchange_stop_id=(
                 row["exchange_stop_id"] if "exchange_stop_id" in keys else ""
             ),
@@ -986,7 +1040,10 @@ class Database:
     # ==================== TRADES ====================
     def create_trade(self, trade: Trade) -> int:
         trade.validate()
-        cost_breakdown_json = json.dumps(trade.cost_breakdown) if trade.cost_breakdown else ""
+        # default=str: o breakdown pode trazer Decimal (ex.: quote_qty de
+        # um fill) e o JSON não aceita Decimal — vira texto, sem perder
+        # o valor; quem lê usa o campo como texto/número, como antes.
+        cost_breakdown_json = json.dumps(trade.cost_breakdown, default=str) if trade.cost_breakdown else ""
         with self.connection() as connection:
             cursor = connection.execute(
                 """INSERT INTO trades
@@ -999,11 +1056,11 @@ class Database:
                     trade.symbol,
                     trade.side,
                     trade.quantity,
-                    trade.price,
-                    trade.fee,
-                    trade.spread_cost,
-                    trade.slippage_cost,
-                    trade.total_cost,
+                    money_str(trade.price),
+                    money_str(trade.fee),
+                    money_str(trade.spread_cost),
+                    money_str(trade.slippage_cost),
+                    money_str(trade.total_cost),
                     1 if trade.is_entry else 0,
                     trade.executed_at,
                     trade.strategy_id,
@@ -1031,11 +1088,11 @@ class Database:
                 symbol=row["symbol"],
                 side=row["side"],
                 quantity=row["quantity"],
-                price=row["price"],
-                fee=row["fee"],
-                spread_cost=row["spread_cost"],
-                slippage_cost=row["slippage_cost"],
-                total_cost=row["total_cost"],
+                price=to_money(row["price"]),
+                fee=to_money(row["fee"]),
+                spread_cost=to_money(row["spread_cost"]),
+                slippage_cost=to_money(row["slippage_cost"]),
+                total_cost=to_money(row["total_cost"]),
                 is_entry=bool(row["is_entry"]),
                 executed_at=row["executed_at"],
                 strategy_id=row["strategy_id"],
@@ -1067,11 +1124,11 @@ class Database:
                 symbol=row["symbol"],
                 side=row["side"],
                 quantity=row["quantity"],
-                price=row["price"],
-                fee=row["fee"],
-                spread_cost=row["spread_cost"],
-                slippage_cost=row["slippage_cost"],
-                total_cost=row["total_cost"],
+                price=to_money(row["price"]),
+                fee=to_money(row["fee"]),
+                spread_cost=to_money(row["spread_cost"]),
+                slippage_cost=to_money(row["slippage_cost"]),
+                total_cost=to_money(row["total_cost"]),
                 is_entry=bool(row["is_entry"]),
                 executed_at=row["executed_at"],
                 strategy_id=row["strategy_id"],
@@ -1125,7 +1182,7 @@ class Database:
                     continue
                 trade.validate()
                 cost_breakdown_json = (
-                    json.dumps(trade.cost_breakdown) if trade.cost_breakdown else ""
+                    json.dumps(trade.cost_breakdown, default=str) if trade.cost_breakdown else ""
                 )
                 connection.execute(
                     """INSERT INTO trades
@@ -1138,11 +1195,11 @@ class Database:
                         trade.symbol,
                         trade.side,
                         trade.quantity,
-                        trade.price,
-                        trade.fee,
-                        trade.spread_cost,
-                        trade.slippage_cost,
-                        trade.total_cost,
+                        money_str(trade.price),
+                        money_str(trade.fee),
+                        money_str(trade.spread_cost),
+                        money_str(trade.slippage_cost),
+                        money_str(trade.total_cost),
                         1 if trade.is_entry else 0,
                         trade.executed_at,
                         trade.strategy_id,

@@ -234,7 +234,7 @@ class IdempotencyTests(unittest.TestCase):
             [c for c in self.futures.calls if c[0] == "market"], []
         )
         self.assertAlmostEqual(
-            self.db.load_wallet().available_balance, 500.4, places=2
+            float(self.db.load_wallet().available_balance), 500.4, places=2
         )
 
     def test_futures_open_releases_reservation_when_order_fails(self):

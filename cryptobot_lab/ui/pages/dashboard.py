@@ -1,10 +1,18 @@
-"""Página Dashboard (Visão geral) - Nexbot."""
+"""Página Dashboard (Visão geral) - Nexbot.
+
+Dinheiro em Decimal (Lote 9 — Decisão 4): os valores exibidos vêm da
+carteira e do P&L em Decimal; a formatação (``_brl``) aceita Decimal e
+mostra 2 casas, como antes. Preços de mercado ao vivo chegam como
+float do motor e viram Decimal na fronteira, com ``to_money``.
+"""
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import streamlit as st
 
 from cryptobot_lab.core.daily_loss import daily_loss_status
+from cryptobot_lab.money import ZERO, to_money
 from cryptobot_lab.data.database import Database, Settings
 from cryptobot_lab.core.engine import remaining_entry_cost
 from cryptobot_lab.exchange.auto_sync import cache_age_seconds, preferred_snapshot, validated_accounts
@@ -40,14 +48,15 @@ MONTHS_PT = {
 }
 
 
-def _brl(value: float, decimals: int = 2) -> str:
-    """Formata um número no padrão brasileiro."""
-    return f"{value:,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+def _brl(value, decimals: int = 2) -> str:
+    """Formata um número no padrão brasileiro (aceita Decimal)."""
+    return f"{to_money(value):,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def _signed_brl(value: float) -> str:
-    signal = "+" if value >= 0 else "−"
-    return f"{signal}{_brl(abs(value))}"
+def _signed_brl(value) -> str:
+    amount = to_money(value)
+    signal = "+" if amount >= 0 else "−"
+    return f"{signal}{_brl(abs(amount))}"
 
 
 def _qty(value: float) -> str:
@@ -73,10 +82,10 @@ def _render_open_positions(
         "Operações que o robô está gerenciando agora (preço e stop em tempo real)",
     )
     for position in positions:
-        mark = prices.get(position.symbol) or float(position.current_price or 0.0)
+        mark = to_money(prices.get(position.symbol) or position.current_price or 0)
         if mark <= 0:
-            mark = float(position.avg_entry_price)
-        quantity = float(position.quantity)
+            mark = to_money(position.avg_entry_price)
+        quantity = to_money(position.quantity)
         if position.side == "long":
             gross = (mark - position.avg_entry_price) * quantity
         else:
@@ -84,8 +93,8 @@ def _render_open_positions(
         open_entry_cost = remaining_entry_cost(
             position, database.get_trades_for_position(position.id)
         )
-        net = float(position.realized_pnl) + gross - open_entry_cost
-        stop = float(position.stop_price)
+        net = to_money(position.realized_pnl) + gross - open_entry_cost
+        stop = to_money(position.stop_price)
         if stop > 0:
             distance = (
                 (mark - stop) / mark * 100
@@ -175,13 +184,16 @@ def dashboard(
         open_positions = database.get_open_positions()
         position_prices = _prices_for_positions(database)
         position_value = sum(
-            float(position.quantity)
-            * (
-                position_prices.get(position.symbol)
-                or float(position.current_price or 0.0)
-                or float(position.avg_entry_price)
-            )
-            for position in open_positions
+            (
+                to_money(position.quantity)
+                * to_money(
+                    position_prices.get(position.symbol)
+                    or position.current_price
+                    or position.avg_entry_price
+                )
+                for position in open_positions
+            ),
+            ZERO,
         )
 
         if not snapshot and not connected and not active_strategies and not has_trades:
@@ -201,9 +213,9 @@ def dashboard(
                 f"Conta {account_label} (Futures): saldo e posições sincronizados "
                 "automaticamente com a Binance Futures."
             )
-            total_balance = float(snapshot.get("total_usdt", 0.0) or 0.0)
-            available_usdt = float(snapshot.get("available_usdt", 0.0) or 0.0)
-            invested_usdt = float(snapshot.get("invested_usdt", 0.0) or 0.0)
+            total_balance = to_money(snapshot.get("total_usdt", 0) or 0)
+            available_usdt = to_money(snapshot.get("available_usdt", 0) or 0)
+            invested_usdt = to_money(snapshot.get("invested_usdt", 0) or 0)
             # Margem em uso (a 1x, igual ao valor das posições abertas).
             capital_in_operation = max(invested_usdt, position_value) if open_positions else invested_usdt
             pct_operation = (
@@ -216,11 +228,11 @@ def dashboard(
             total_profit_pct = (
                 (total_profit / wallet.initial_capital * 100)
                 if wallet.initial_capital > 0
-                else 0.0
+                else ZERO
             )
             today_profit = realized_pnl_today(database, cache=cache)
             today_profit_pct = (
-                (today_profit / total_balance * 100) if total_balance > 0 else 0.0
+                (today_profit / total_balance * 100) if total_balance > 0 else ZERO
             )
             series = realized_pnl_series(database, cache=cache)
         else:
@@ -229,25 +241,25 @@ def dashboard(
                     "Não foi possível consultar o saldo da conta Binance agora. "
                     "Os números abaixo são da carteira simulada local, não da conta."
                 )
-            total_balance = wallet.total_equity or wallet.available_balance or 0.0
+            total_balance = wallet.total_equity or wallet.available_balance or ZERO
             available_usdt = wallet.available_balance
             capital_in_operation = (
-                position_value if position_value > 0 else max(0.0, wallet.invested_capital)
+                position_value if position_value > 0 else max(ZERO, wallet.invested_capital)
             )
             pct_operation = (
-                (capital_in_operation / total_balance * 100) if total_balance > 0 else 0.0
+                (capital_in_operation / total_balance * 100) if total_balance > 0 else ZERO
             )
 
             total_profit = wallet.realized_pnl + wallet.unrealized_pnl
             total_profit_pct = (
                 (total_profit / wallet.initial_capital * 100)
                 if wallet.initial_capital > 0
-                else 0.0
+                else ZERO
             )
 
             today_profit = realized_pnl_today(database, cache=cache)
             today_profit_pct = (
-                (today_profit / total_balance * 100) if total_balance > 0 else 0.0
+                (today_profit / total_balance * 100) if total_balance > 0 else ZERO
             )
             series = realized_pnl_series(database, cache=cache)
 
@@ -296,7 +308,7 @@ def dashboard(
             entry_fee_totals=cache.entry_fee_totals(),
         )
         utc_today = datetime.now(timezone.utc)
-        remaining = max(0.0, daily.limit - daily.loss_today)
+        remaining = max(ZERO, daily.limit - daily.loss_today)
         with st.container(border=True):
             st.markdown("**Limite de perda do dia**")
             col_limit, col_loss, col_left, col_day = st.columns(4)
@@ -330,7 +342,8 @@ def dashboard(
             chart_container(
                 title="Resultado acumulado",
                 unit="USDT",
-                values=[point["value"] for point in series],
+                # O gráfico recebe float (exibição); a série guarda Decimal.
+                values=[float(point["value"]) for point in series],
                 dates=_series_labels(series),
                 active_period=period,
                 theme=theme,

@@ -215,11 +215,11 @@ class EngineTests(unittest.TestCase):
         trades = self.db.get_trades_for_position(position_id)
         entry_cost = sum(trade.total_cost for trade in trades if trade.is_entry)
         exit_cost = sum(trade.total_cost for trade in trades if not trade.is_entry)
-        expected = (51000.0 - 50000.0) * 0.2 - exit_cost - entry_cost
+        expected = (51000.0 - 50000.0) * 0.2 - float(exit_cost) - float(entry_cost)
 
         position = self.db.get_position(position_id)
         self.assertEqual(position.status, "closed")
-        self.assertAlmostEqual(position.realized_pnl, expected, places=4)
+        self.assertAlmostEqual(float(position.realized_pnl), expected, places=4)
 
     def test_partial_exit_does_not_double_count_closed_costs_as_unrealized(self):
         opened = self.engine.execute_buy(
@@ -233,14 +233,14 @@ class EngineTests(unittest.TestCase):
             if trade.is_entry
         )
         remaining_entry_cost = (
-            entry_trade.total_cost * position.quantity / entry_trade.quantity
+            float(entry_trade.total_cost) * position.quantity / entry_trade.quantity
         )
 
         self.engine.update_position_price("ema_trend", 52000.0)
         wallet = self.db.load_wallet()
-        expected = (52000.0 - position.avg_entry_price) * position.quantity
+        expected = (52000.0 - float(position.avg_entry_price)) * position.quantity
         expected -= remaining_entry_cost
-        self.assertAlmostEqual(wallet.unrealized_pnl, expected, places=4)
+        self.assertAlmostEqual(float(wallet.unrealized_pnl), expected, places=4)
 
     def test_wallet_unrealized_pnl_aggregates_multiple_symbols(self):
         first = self.engine.execute_buy(
@@ -267,13 +267,13 @@ class EngineTests(unittest.TestCase):
             )
             mark = {"BTCUSDT": 51000.0, "ETHUSDT": 2600.0}[position.symbol]
             remaining_entry_cost = (
-                entry.total_cost * position.quantity / entry.quantity
+                float(entry.total_cost) * position.quantity / entry.quantity
             )
             expected += (
-                (mark - position.avg_entry_price) * position.quantity
+                (mark - float(position.avg_entry_price)) * position.quantity
                 - remaining_entry_cost
             )
-        self.assertAlmostEqual(self.db.load_wallet().unrealized_pnl, expected, places=4)
+        self.assertAlmostEqual(float(self.db.load_wallet().unrealized_pnl), expected, places=4)
 
     def test_update_position_price(self):
         self.engine.execute_buy("ema_trend", "BTCUSDT", 50000.0, 0.1, stop_price=49000.0)

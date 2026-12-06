@@ -95,17 +95,17 @@ class CostCalculatorTests(unittest.TestCase):
             is_maker=False,
         )
         # Gross profit = 0.1 * (51000 - 50000) = 100 USDT
-        self.assertAlmostEqual(result.gross_value, 100.0)
+        self.assertAlmostEqual(float(result.gross_value), 100.0)
         # Fees: buy 0.1*50000*0.00075 + sell 0.1*51000*0.00075 = 3.75 + 3.825 = 7.575
-        self.assertAlmostEqual(result.buy_fee, 3.75)
-        self.assertAlmostEqual(result.sell_fee, 3.825)
+        self.assertAlmostEqual(float(result.buy_fee), 3.75)
+        self.assertAlmostEqual(float(result.sell_fee), 3.825)
         # Spread: entry (ask-mid)*0.1 + exit (mid-bid)*0.1 = (50010-50005)*0.1 + (50005-50000)*0.1 = 0.5 + 0.5 = 1.0
-        self.assertAlmostEqual(result.spread_cost, 1.0)
+        self.assertAlmostEqual(float(result.spread_cost), 1.0)
         # A ordem cabe no primeiro nível dos dois lados; não há slippage além
         # do spread já contabilizado.
-        self.assertAlmostEqual(result.slippage_cost, 0.0)
-        self.assertAlmostEqual(result.total_costs, 8.575)
-        self.assertAlmostEqual(result.net_profit, 91.425)
+        self.assertAlmostEqual(float(result.slippage_cost), 0.0)
+        self.assertAlmostEqual(float(result.total_costs), 8.575)
+        self.assertAlmostEqual(float(result.net_profit), 91.425)
 
     def test_round_trip_short_sell_then_buy(self):
         """Short: vende a 50000, compra a 49000, qty 0.1 BTC."""
@@ -117,14 +117,14 @@ class CostCalculatorTests(unittest.TestCase):
             is_maker=False,
         )
         # Gross profit = 0.1 * (50000 - 49000) = 100 USDT
-        self.assertAlmostEqual(result.gross_value, 100.0)
+        self.assertAlmostEqual(float(result.gross_value), 100.0)
         # Fees: sell entry 0.1*50000*0.00075 + buy exit 0.1*49000*0.00075 = 3.75 + 3.675 = 7.425
-        self.assertAlmostEqual(result.sell_fee, 3.75)
-        self.assertAlmostEqual(result.buy_fee, 3.675)
+        self.assertAlmostEqual(float(result.sell_fee), 3.75)
+        self.assertAlmostEqual(float(result.buy_fee), 3.675)
         # Spread: entry (mid-bid)*0.1 + exit (ask-mid)*0.1 = 0.5 + 0.5 = 1.0
-        self.assertAlmostEqual(result.spread_cost, 1.0)
+        self.assertAlmostEqual(float(result.spread_cost), 1.0)
         # O volume cabe no melhor nível; a variação do preço-alvo não é slippage.
-        self.assertAlmostEqual(result.slippage_cost, 0.0)
+        self.assertAlmostEqual(float(result.slippage_cost), 0.0)
 
     def test_single_leg_buy(self):
         """Calcula custo de uma única compra."""
@@ -134,9 +134,9 @@ class CostCalculatorTests(unittest.TestCase):
             is_buy=True,
             is_maker=False,
         )
-        self.assertAlmostEqual(result["fee"], 3.75)
-        self.assertAlmostEqual(result["spread_cost"], 0.5)
-        self.assertAlmostEqual(result["slippage_cost"], 0.0)
+        self.assertAlmostEqual(float(result["fee"]), 3.75)
+        self.assertAlmostEqual(float(result["spread_cost"]), 0.5)
+        self.assertAlmostEqual(float(result["slippage_cost"]), 0.0)
 
     def test_single_leg_sell(self):
         """Calcula custo de uma única venda."""
@@ -146,9 +146,9 @@ class CostCalculatorTests(unittest.TestCase):
             is_buy=False,
             is_maker=False,
         )
-        self.assertAlmostEqual(result["fee"], 3.75)
-        self.assertAlmostEqual(result["spread_cost"], 0.5)
-        self.assertAlmostEqual(result["slippage_cost"], 0.0)
+        self.assertAlmostEqual(float(result["fee"]), 3.75)
+        self.assertAlmostEqual(float(result["spread_cost"]), 0.5)
+        self.assertAlmostEqual(float(result["slippage_cost"]), 0.0)
 
     def test_slippage_only_counts_depth_beyond_best_quote(self):
         result = self.calculator.calculate_round_trip(
@@ -159,7 +159,7 @@ class CostCalculatorTests(unittest.TestCase):
             is_maker=False,
         )
         # Compra média 50015 vs ask 50010; venda média 49995 vs bid 50000.
-        self.assertAlmostEqual(result.slippage_cost, 20.0)
+        self.assertAlmostEqual(float(result.slippage_cost), 20.0)
 
     def test_no_depth_no_slippage(self):
         """Sem depth, slippage deve ser zero."""
