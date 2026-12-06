@@ -31,11 +31,18 @@ O que este runner faz diferente do script solto que existia antes
 
 Uso (a partir da raiz do repositório, com o venv do projeto)::
 
-    python -m cryptobot_lab.backtest.runner --out backtest_30d_honesto.json
+    python -m cryptobot_lab.backtest.runner --days 30 --out backtest_30d_honesto.json
+    python -m cryptobot_lab.backtest.runner --days 7 --out backtest_7d_honesto.json
 
-Os candles vêm da Binance Futures (testnet, dados públicos, sem login).
-A janela é fixa — 05/11 a 05/12/2026 — para os números continuarem
-comparáveis com a régua dos lotes anteriores.
+A janela é um parâmetro (``--days``), com 30 dias como padrão — a régua
+de 30 dias continua funcionando exatamente como antes. Com 7 dias, a
+janela é a MESMA janela final (termina em 05/12/2026, ou seja,
+28/11 a 05/12/2026), com os mesmos 300 candles de aquecimento, as
+mesmas taxas, a mesma derrapagem e as mesmas premissas — só a janela
+muda. A divisão dentro/fora da amostra é proporcional à janela
+(primeiros ~2/3 dentro, o resto fora): 30 dias -> 20 dentro + 10 fora;
+7 dias -> 5 dentro + 2 fora. Com 7 dias, o "fora da amostra" tem só
+2 dias — é uma validação fraca, e o relatório diz isso com clareza.
 """
 
 from __future__ import annotations
@@ -48,7 +55,7 @@ import time
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -64,13 +71,17 @@ from cryptobot_lab.backtest import report as report_module
 SYMBOL = "BTCUSDT"
 STRATEGY_ID = "trend_trail"
 
-# Janela fixa de 30 dias operados (igual à régua dos lotes 0–9), em UTC.
+# Janela de 30 dias operados por padrão (a régua dos lotes 0–9), em UTC.
 # Fim: 2026-12-05 21:52 — o último candle completo de 5m abre às 21:45.
+# O fim é FIXO: qualquer janela (7 ou 30 dias) termina aqui; só o
+# começo muda. 7 dias -> 28/11 a 05/12/2026.
 WINDOW_END = datetime(2026, 12, 5, 21, 52, tzinfo=timezone.utc)
-DAYS = 30
+DAYS = 30  # padrão; use --days para outra janela (ex.: 7, ciclo semanal)
+DEFAULT_DAYS = DAYS
 WARMUP_5M = 300  # candles de aquecimento, sem operar
-IN_SAMPLE_DAYS = 20  # primeiros 20 dias: dentro da amostra
-OUT_SAMPLE_DAYS = 10  # últimos 10 dias: fora da amostra (validação)
+IN_SAMPLE_DAYS = 20  # primeiros 20 dias (de 30): dentro da amostra
+OUT_SAMPLE_DAYS = 10  # últimos 10 dias (de 30): fora da amostra (validação)
+CANDLES_PER_DAY_5M = 288  # 24h * 12 candles de 5m por hora
 INITIAL_EQUITY = Decimal("10000")
 
 # Custos: taxa taker 0,04% por lado (Binance Futures) e derrapagem de
@@ -85,6 +96,37 @@ KLINES_BASE = "https://testnet.binancefuture.com/fapi/v1/klines"
 INTERVAL_MS = {"5m": 300_000, "15m": 900_000}
 
 CLOSE_REASONS = ("stop", "trailing", "close", "manual", "outro")
+
+
+def split_days(days: int) -> tuple[int, int]:
+    """Divide a janela em dentro/fora da amostra, proporcional ao tamanho.
+
+    A regra é sempre a mesma: os primeiros ~2/3 da janela são "dentro
+    da amostra" (para observar) e o resto é "fora da amostra" (para
+    validar). Com 30 dias dá 20 + 10, igual a antes; com 7 dias dá
+    5 + 2. Janela de 1 dia não tem fora da amostra (1 + 0) — o relatório
+    diz isso, em vez de inventar uma divisão que não existe.
+    """
+    if days <= 1:
+        return days, 0
+    inside = max(1, round(days * 2 / 3))
+    inside = min(inside, days - 1)
+    return inside, days - inside
+
+
+def window_dates(days: int) -> tuple[datetime, datetime]:
+    """Começo e fim da janela operada, em UTC.
+
+    O fim é sempre WINDOW_END (05/12/2026 21:52); o começo recua
+    ``days`` dias a partir dele. 7 dias -> 28/11/2026 21:52.
+    """
+    return WINDOW_END - timedelta(days=days), WINDOW_END
+
+
+def window_candle_counts(days: int) -> tuple[int, int]:
+    """Quantos candles de 5m a janela tem: (operados, total com aquecimento)."""
+    operated = days * CANDLES_PER_DAY_5M
+    return operated, operated + WARMUP_5M
 
 
 # ---------------------------------------------------------------------------
@@ -295,15 +337,22 @@ def fetch_klines(interval: str, start_ms: int, end_ms: int, symbol: str = SYMBOL
     return candles
 
 
-def fetch_window(symbol: str = SYMBOL) -> tuple[list[Candle], list[Candle]]:
-    """Busca a janela fixa de 30 dias + aquecimento, nos dois timeframes."""
+def fetch_window(
+    days: int = DAYS, symbol: str = SYMBOL
+) -> tuple[list[Candle], list[Candle]]:
+    """Busca a janela de ``days`` dias + aquecimento, nos dois timeframes.
+
+    O fim é sempre 05/12/2026: com 7 dias a janela operada é
+    28/11 a 05/12/2026; com 30 dias (padrão), 05/11 a 05/12/2026.
+    ``symbol`` (Lote 10 — Multi-moedas) é a moeda buscada.
+    """
     end_ms = int(WINDOW_END.timestamp() * 1000)
-    start_ms = end_ms - (DAYS * 24 * 12 + WARMUP_5M + 288) * 300_000
+    operated, total = window_candle_counts(days)
+    start_ms = end_ms - (total + CANDLES_PER_DAY_5M) * 300_000
     kl5 = fetch_klines("5m", start_ms, end_ms, symbol=symbol)
     kl15 = fetch_klines("15m", start_ms, end_ms, symbol=symbol)
-    # Corta para exatamente 30 dias operados (8640 candles de 5m) + 300
-    # de aquecimento.
-    kl5 = kl5[-(DAYS * 24 * 12 + WARMUP_5M):]
+    # Corta para exatamente ``days`` dias operados + 300 de aquecimento.
+    kl5 = kl5[-total:]
     kl15 = [c for c in kl15 if c.timestamp >= kl5[0].timestamp - 900_000]
     return kl5, kl15
 
@@ -362,6 +411,9 @@ class BacktestResult:
     cut_ts: int = 0
     equity_at_cut: Decimal = ZERO
     sizing: dict = field(default_factory=dict)
+    days: int = DAYS
+    in_sample_days: int = IN_SAMPLE_DAYS
+    out_sample_days: int = OUT_SAMPLE_DAYS
 
     def to_dict(self) -> dict:
         """Versão JSON do resultado (Decimal vira float com 2 casas)."""
@@ -411,6 +463,9 @@ class BacktestResult:
             "cut_ts": self.cut_ts,
             "equity_at_cut": _money(self.equity_at_cut),
             "sizing": self.sizing,
+            "days": self.days,
+            "in_sample_days": self.in_sample_days,
+            "out_sample_days": self.out_sample_days,
         }
 
 
@@ -459,7 +514,8 @@ def run_backtest(
     *,
     initial_equity: Decimal = INITIAL_EQUITY,
     warmup: int = WARMUP_5M,
-    in_sample_days: int = IN_SAMPLE_DAYS,
+    days: int = DAYS,
+    in_sample_days: int | None = None,
     symbol: str = SYMBOL,
 ) -> BacktestResult:
     """Roda a trend_trail real sobre os candles dados e devolve o resultado.
@@ -468,18 +524,30 @@ def run_backtest(
     direção. O motor é o ``ExecutionEngine`` de verdade, em modo
     Simulado, com a regra diária e o porteiro de risco ligados — a
     única diferença para o ao vivo é o relógio simulado e o banco
-    temporário. ``symbol`` (Lote 10 — Multi-moedas) é a moeda deste
-    backtest: cada moeda roda separada, com seu próprio banco
-    temporário e patrimônio inicial.
+    temporário.
+
+    ``days`` é o tamanho da janela operada (30 por padrão, 7 no ciclo
+    semanal). A divisão dentro/fora da amostra é proporcional à janela
+    (ver ``split_days``); com 30 dias continua 20 + 10, como antes.
+    ``symbol`` (Lote 10 — Multi-moedas) é a moeda deste backtest: cada
+    moeda roda separada, com seu próprio banco temporário e patrimônio
+    inicial.
     """
     result = BacktestResult(symbol=symbol)
+    result.days = days
+    if in_sample_days is None:
+        in_sample_days, out_sample_days = split_days(days)
+    else:
+        out_sample_days = max(0, days - in_sample_days)
+    result.in_sample_days = in_sample_days
+    result.out_sample_days = out_sample_days
     result.window_start_ts = candles_5m[0].timestamp
     result.window_end_ts = candles_5m[-1].timestamp
     result.candles_5m = len(candles_5m)
     result.candles_operated = max(0, len(candles_5m) - warmup)
     result.operated_start_ts = candles_5m[warmup].timestamp
     result.operated_end_ts = candles_5m[-1].timestamp
-    cut_index = warmup + in_sample_days * 288
+    cut_index = warmup + in_sample_days * CANDLES_PER_DAY_5M
     # Janela curta (ex.: teste com candles sintéticos): o corte cai no
     # último candle e tudo fica dentro da amostra.
     cut_index = min(cut_index, len(candles_5m) - 1)
@@ -761,10 +829,20 @@ def run_backtest(
 # ---------------------------------------------------------------------------
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Busca os candles, roda o backtest, imprime e salva o relatório."""
+def default_out(days: int, symbol: str = SYMBOL) -> str:
+    """Nome padrão do JSON do relatório para a janela e a moeda dadas."""
+    if symbol == SYMBOL:
+        return f"backtest_{days}d_honesto.json"
+    return f"backtest_{days}d_honesto_{symbol}.json"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Argumentos de linha de comando do backtest."""
     parser = argparse.ArgumentParser(
-        description="Backtest honesto de 30 dias (trend_trail, uma moeda por vez)."
+        description=(
+            "Backtest honesto (trend_trail, uma moeda por vez). "
+            "Janela padrão de 30 dias (a régua); --days 7 roda o ciclo semanal."
+        )
     )
     parser.add_argument(
         "--symbol",
@@ -772,26 +850,47 @@ def main(argv: list[str] | None = None) -> int:
         help="moeda do backtest (ex.: BTCUSDT, ETHUSDT). Padrão: BTCUSDT.",
     )
     parser.add_argument(
-        "--out",
-        default="backtest_30d_honesto.json",
-        help="arquivo JSON onde o relatório será salvo",
+        "--days",
+        type=int,
+        default=DAYS,
+        help=(
+            "tamanho da janela operada, em dias (padrão: 30, a régua; "
+            "7 = ciclo semanal, 28/11 a 05/12/2026)"
+        ),
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--out",
+        default=None,
+        help=(
+            "arquivo JSON onde o relatório será salvo "
+            "(padrão: backtest_<dias>d_honesto.json)"
+        ),
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Busca os candles, roda o backtest, imprime e salva o relatório."""
+    args = build_parser().parse_args(argv)
+    if args.days < 1:
+        print("Erro: --days precisa ser 1 ou mais.")
+        return 2
     symbol = str(args.symbol or SYMBOL).strip().upper()
+    out = args.out or default_out(args.days, symbol)
 
     print(f"Buscando candles reais da Binance Futures (testnet, público) — {symbol}...")
-    kl5, kl15 = fetch_window(symbol=symbol)
+    kl5, kl15 = fetch_window(args.days, symbol=symbol)
     print(f"{len(kl5)} candles 5m, {len(kl15)} candles 15m")
     print(
         f"Período total: {fmt_ts(kl5[0].timestamp)} -> {fmt_ts(kl5[-1].timestamp)} | "
         f"{symbol} início {kl5[0].close:.2f} fim {kl5[-1].close:.2f}"
     )
 
-    result = run_backtest(kl5, kl15, symbol=symbol)
+    result = run_backtest(kl5, kl15, days=args.days, symbol=symbol)
     report = report_module.build_report(result)
     print()
     print(report_module.render_text(report))
-    Path(args.out).write_text(
+    Path(out).write_text(
         json.dumps(
             {"resultado": result.to_dict(), "relatorio": report},
             indent=2,
@@ -801,7 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
     print()
-    print(f"Resultado salvo em {args.out}")
+    print(f"Resultado salvo em {out}")
     return 0
 
 

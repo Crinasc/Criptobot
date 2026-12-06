@@ -125,6 +125,22 @@ Também existe um modo standalone (para rodar sem a interface). **Não rode os d
 & '.\.venv\Scripts\python.exe' -m cryptobot_lab.background_engine
 ```
 
+## Backtest honesto
+
+Roda a `trend_trail` de verdade sobre candles reais da Binance Futures
+e mostra o resultado com custos explícitos. É só régua de calibração —
+não muda parâmetro nenhum nem envia ordem.
+
+```powershell
+# Ciclo semanal: 7 dias (28/11 a 05/12/2026)
+& '.\.venv\Scripts\python.exe' -m cryptobot_lab.backtest.runner --days 7
+
+# Régua: 30 dias (05/11 a 05/12/2026) — é o padrão quando não passa --days
+& '.\.venv\Scripts\python.exe' -m cryptobot_lab.backtest.runner --days 30
+```
+
+Detalhes em [`cryptobot_lab/backtest/README.md`](cryptobot_lab/backtest/README.md).
+
 ## Testes
 
 Na pasta do projeto:

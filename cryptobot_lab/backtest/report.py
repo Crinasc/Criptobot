@@ -15,6 +15,7 @@ from decimal import Decimal
 
 from cryptobot_lab.backtest.runner import (
     CLOSE_REASONS,
+    DAYS,
     IN_SAMPLE_DAYS,
     MONTE_CARLO_RUNS,
     MONTE_CARLO_SEED,
@@ -148,8 +149,86 @@ def _segment(records: list[dict], label: str) -> dict:
     }
 
 
+def _assumptions_for(days: int, in_days: int, out_days: int, trades: int,
+                     periodo: list[str], base: list[str] | None = None) -> list[str]:
+    """Premissas do relatório, com a janela e o número de operações reais.
+
+    A lista base (ASSUMPTIONS, ou ``base`` quando dada — o Lote 10 já
+    troca nela o símbolo e o número de operações) descreve a janela
+    padrão de 30 dias e o Monte Carlo com 174 operações (o número da
+    régua). Aqui as duas premissas que dependem da janela são reescritas
+    com os valores reais desta rodada — para um backtest de 7 dias
+    ninguém ler "30 dias" nem "174 operações" como se fosse desta janela.
+    """
+    window_text = (
+        f"Janela de {days} dias operados ({periodo[0]} a {periodo[1]}) + "
+        "300 candles de aquecimento, com candles reais da Binance "
+        "Futures (testnet, públicos). "
+    )
+    if days == DAYS:
+        window_text += "A janela é a mesma da régua dos lotes anteriores."
+    else:
+        window_text += (
+            "A janela termina no mesmo dia da régua (05/12/2026); só o "
+            "começo muda. Não é a régua de 30 dias — não compare os "
+            "números com ela."
+        )
+    mc_text = (
+        "O Monte Carlo sorteia as operações COM reposição (bootstrap, "
+        f"1.000 sorteios, semente fixa 42): cada sorteio monta uma nova "
+        f"sequência sorteando {trades} "
+        f"{'operação' if trades == 1 else 'operações'} dentre as "
+        "observadas, podendo repetir umas e deixar outras de fora. É um "
+        "teste de robustez, não uma previsão de ganho."
+    )
+    assumptions = list(base) if base is not None else list(ASSUMPTIONS)
+    assumptions[0] = window_text
+    for index, text in enumerate(assumptions):
+        if text.startswith("O Monte Carlo sorteia"):
+            assumptions[index] = mc_text
+            break
+    if out_days == 0:
+        assumptions.append(
+            "Janela curta demais para validação fora da amostra: todas as "
+            "operações ficaram dentro da amostra, porque não sobrou nenhum "
+            "dia para validar. O número fora da amostra é zero por falta "
+            "de dias, não por falta de operações."
+        )
+    elif days != DAYS:
+        assumptions.append(
+            f"Divisão dentro/fora da amostra proporcional à janela: "
+            f"primeiros {in_days} dias dentro, últimos {out_days} dias "
+            "fora. Com só "
+            f"{out_days} {'dia' if out_days == 1 else 'dias'} fora da "
+            "amostra, a validação é fraca — poucas operações cabem nela."
+        )
+    return assumptions
+
+
+def _nao_prova(days: int, out_days: int) -> str:
+    """O que o backtest não prova, com o tamanho real da janela."""
+    if out_days == 0:
+        fora = "não houve validação fora da amostra (a janela é curta demais)"
+    else:
+        fora = (
+            f"o resultado fora da amostra (últimos {out_days} "
+            f"{'dia' if out_days == 1 else 'dias'}) não depende de ajuste "
+            "feito olhando esses dias — nenhum ajuste foi feito"
+        )
+    return (
+        "Não prova que o robô vai ganhar dinheiro ao vivo: o passado não "
+        "se repete, o stop ao vivo pode executar pior, o funding não foi "
+        f"contado e {days} {'dia é' if days == 1 else 'dias são'} pouco. "
+        "O que ele prova é outra coisa: que o robô roda do início ao fim "
+        f"sem erro, que os custos estão explícitos e que {fora}."
+    )
+
+
 def build_report(result) -> dict:
     """Monta o relatório completo a partir do resultado do runner."""
+    days = getattr(result, "days", DAYS)
+    in_days = getattr(result, "in_sample_days", IN_SAMPLE_DAYS)
+    out_days = getattr(result, "out_sample_days", OUT_SAMPLE_DAYS)
     # Lote 10 — Multi-moedas: o relatório é por moeda (``result.symbol``,
     # padrão BTCUSDT para resultados antigos). A régua da main só existe
     # para BTC: nas outras moedas não há "antes" para comparar — o texto
@@ -199,8 +278,9 @@ def build_report(result) -> dict:
         "fechamentos_por_close": result.closes_close,
         "inversoes": result.inversions,
     }
-    if symbol == "BTCUSDT":
+    if days == DAYS and symbol == "BTCUSDT":
         comparison = {
+            "aplicavel": True,
             "regua_main_antes": BASELINE_MAIN,
             "backtest_honesto_depois": new,
             "diferencas": {
@@ -227,8 +307,31 @@ def build_report(result) -> dict:
                 "sendo só régua de calibração."
             ),
         }
-    else:
+    elif symbol == "BTCUSDT":
+        # A régua da main é um backtest de 30 dias (05/11–05/12/2026).
+        # Comparar uma janela de 7 dias com ela seria comparar períodos
+        # diferentes — os números não são comparáveis, então o relatório
+        # não mostra a comparação; mostra o motivo, para ninguém
+        # confundir.
         comparison = {
+            "aplicavel": False,
+            "regua_main_antes": BASELINE_MAIN,
+            "motivo": (
+                f"A régua da main é um backtest de 30 dias (05/11 a "
+                f"05/12/2026, 174 operações). Esta janela tem {days} dias "
+                "e cobre só parte dela, então a comparação direta não "
+                "vale: períodos diferentes dão números diferentes mesmo "
+                "sem nada mudar no robô. Para comparar com a régua, rode "
+                "os 30 dias; para acompanhar a semana, compare este "
+                "backtest de 7 dias com o de 7 dias da semana anterior."
+            ),
+        }
+    elif days == DAYS:
+        # A régua da main só existe para BTCUSDT: nas outras moedas não
+        # há "antes" para comparar — este é o primeiro backtest honesto
+        # desta moeda, e ele vira a régua dela daqui para frente.
+        comparison = {
+            "aplicavel": False,
             "regua_main_antes": None,
             "backtest_honesto_depois": new,
             "diferencas": {},
@@ -240,18 +343,39 @@ def build_report(result) -> dict:
                 "backtest continua sendo só régua de calibração."
             ),
         }
+    else:
+        # Nem a janela é a da régua (30 dias) nem a moeda é o BTCUSDT:
+        # não há "antes" para comparar, por dois motivos ao mesmo tempo.
+        comparison = {
+            "aplicavel": False,
+            "regua_main_antes": None,
+            "backtest_honesto_depois": new,
+            "diferencas": {},
+            "motivo": (
+                f"A régua da main só existe para BTCUSDT em 30 dias "
+                f"(05/11 a 05/12/2026, 174 operações). Este backtest é de "
+                f"{symbol} em {days} dias, então não há 'antes' para "
+                "comparar — períodos e moedas diferentes dão números "
+                "diferentes mesmo sem nada mudar no robô."
+            ),
+        }
+
+    periodo_operado = [
+        datetime.fromtimestamp(
+            result.operated_start_ts / 1000, tz=timezone.utc
+        ).strftime("%d/%m/%Y %H:%M"),
+        datetime.fromtimestamp(
+            result.operated_end_ts / 1000, tz=timezone.utc
+        ).strftime("%d/%m/%Y %H:%M"),
+    ]
 
     return {
-        "titulo": f"Backtest honesto — 30 dias (trend_trail, {symbol})",
+        "titulo": f"Backtest honesto — {days} dias (trend_trail, {symbol})",
         "janela": {
-            "periodo_operado": [
-                datetime.fromtimestamp(
-                    result.operated_start_ts / 1000, tz=timezone.utc
-                ).strftime("%d/%m/%Y %H:%M"),
-                datetime.fromtimestamp(
-                    result.operated_end_ts / 1000, tz=timezone.utc
-                ).strftime("%d/%m/%Y %H:%M"),
-            ],
+            "dias_operados": days,
+            "periodo_operado": periodo_operado,
+            "dentro_da_amostra_dias": in_days,
+            "fora_da_amostra_dias": out_days,
             "candles_5m_total": result.candles_5m,
             "candles_operados": result.candles_operated,
             "capital_inicial": 10000.0,
@@ -299,24 +423,19 @@ def build_report(result) -> dict:
             for reason, values in by_reason.items()
         },
         "dentro_da_amostra": _segment(
-            inside, f"primeiros {IN_SAMPLE_DAYS} dias operados (para observar)"
+            inside, f"primeiros {in_days} dias operados (para observar)"
         ),
         "fora_da_amostra": _segment(
-            outside, f"últimos {OUT_SAMPLE_DAYS} dias operados (para validar)"
+            outside, f"últimos {out_days} dias operados (para validar)"
         ),
         "patrimonio_liquido_no_corte": _money(result.equity_at_cut),
         "monte_carlo": mc,
         "comparacao_com_regua": comparison,
-        "premissas": assumptions,
-        "o_que_este_backtest_nao_prova": (
-            "Não prova que o robô vai ganhar dinheiro ao vivo: o passado não "
-            "se repete, o stop ao vivo pode executar pior, o funding não foi "
-            "contado e 30 dias é pouco. O que ele prova é outra coisa: que o "
-            "robô roda do início ao fim sem erro, que os custos estão "
-            "explícitos e que o resultado fora da amostra (últimos 10 dias) "
-            "não depende de ajuste feito olhando esses dias — nenhum ajuste "
-            "foi feito."
+        "premissas": _assumptions_for(
+            days, in_days, out_days, len(records), periodo_operado,
+            base=assumptions,
         ),
+        "o_que_este_backtest_nao_prova": _nao_prova(days, out_days),
     }
 
 
@@ -325,7 +444,19 @@ def render_text(report: dict) -> str:
     lines: list[str] = []
     resumo = report["resumo"]
     janela = report["janela"]
-    lines.append("=== BACKTEST HONESTO — 30 DIAS (régua de calibração) ===")
+    days = janela["dias_operados"]
+    in_days = janela["dentro_da_amostra_dias"]
+    lines.append(f"=== BACKTEST HONESTO — {days} DIAS ===")
+    lines.append(
+        f"Janela: {days} dias ({janela['periodo_operado'][0]} -> "
+        f"{janela['periodo_operado'][1]}) | "
+        + (
+            "a régua de calibração (comparável com a main)"
+            if days == DAYS
+            else "ciclo semanal — NÃO é a régua de 30 dias, não compare "
+            "os números com ela"
+        )
+    )
     lines.append(
         f"Período operado: {janela['periodo_operado'][0]} -> {janela['periodo_operado'][1]}"
     )
@@ -379,7 +510,7 @@ def render_text(report: dict) -> str:
         f"operações, líquido {_fmt(outside['resultado_liquido'])}"
     )
     lines.append(
-        "Patrimônio líquido no corte (fim do 20º dia): "
+        f"Patrimônio líquido no corte (fim do {in_days}º dia): "
         f"{_fmt(report['patrimonio_liquido_no_corte'])}"
     )
     mc = report["monte_carlo"]
@@ -394,7 +525,7 @@ def render_text(report: dict) -> str:
             f"{mc['probabilidade_de_prejuizo'] * 100:.1f}%"
         )
     comp = report["comparacao_com_regua"]
-    if comp.get("regua_main_antes"):
+    if comp.get("aplicavel"):
         lines.append(
             f"Régua da main (antes): líquido {_fmt(comp['regua_main_antes']['patrimonio_final_liquido'])} "
             f"em {comp['regua_main_antes']['posicoes_fechadas']} operações, taxas "
@@ -404,6 +535,8 @@ def render_text(report: dict) -> str:
             f"{_fmt(comp['backtest_honesto_depois']['taxas_totais'])} + slippage "
             f"{_fmt(comp['backtest_honesto_depois']['slippage_total'])}"
         )
+    elif comp.get("motivo"):
+        lines.append(f"Comparação com a régua: não se aplica. {comp['motivo']}")
     else:
         lines.append(
             f"Honesto: líquido {_fmt(comp['backtest_honesto_depois']['patrimonio_final_liquido'])} "
