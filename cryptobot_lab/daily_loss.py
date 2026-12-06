@@ -136,7 +136,12 @@ def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, f
 
 
 def realized_pnl_today_utc(
-    database: Database, day: date | None = None
+    database: Database,
+    day: date | None = None,
+    *,
+    trades=None,
+    positions=None,
+    entry_fee_totals=None,
 ) -> float:
     """P&L realizado líquido do dia (calendário UTC), em USDT.
 
@@ -145,12 +150,22 @@ def realized_pnl_today_utc(
     Ordens importadas da Binance sem posição local (``position_id <= 0``)
     ficam fora, como em ``transaction_view.realized_pnl_today`` — a
     diferença aqui é a base de data: UTC, e não o fuso local.
+
+    ``trades`` / ``positions`` / ``entry_fee_totals`` (opcionais) recebem
+    dados já lidos pelo chamador (ex.: o cache do refresh do dashboard),
+    para não varrer o banco de novo; sem eles, lê do banco como antes.
     """
     target = day or datetime.now(timezone.utc).date()
-    positions = {position.id: position for position in database.get_all_positions()}
-    entry_fees, entry_quantities = _entry_fee_totals(database)
+    if positions is None:
+        positions = database.get_all_positions()
+    positions_map = {position.id: position for position in positions}
+    if entry_fee_totals is None:
+        entry_fee_totals = _entry_fee_totals(database)
+    entry_fees, entry_quantities = entry_fee_totals
     total = 0.0
-    for trade in database.get_all_trades(limit=_REALIZED_TODAY_TRADE_LIMIT):
+    if trades is None:
+        trades = database.get_all_trades(limit=_REALIZED_TODAY_TRADE_LIMIT)
+    for trade in trades:
         if trade.is_entry or trade.position_id <= 0:
             continue
         executed = _parse_utc(trade.executed_at)
@@ -158,7 +173,7 @@ def realized_pnl_today_utc(
             continue
         total += _trade_realized_pnl(
             trade,
-            positions.get(trade.position_id),
+            positions_map.get(trade.position_id),
             entry_fees.get(trade.position_id, 0.0),
             entry_quantities.get(trade.position_id, 0.0),
         )
@@ -180,16 +195,24 @@ def daily_loss_status(
     database: Database,
     settings=None,
     day: date | None = None,
+    *,
+    wallet=None,
+    trades=None,
+    positions=None,
+    entry_fee_totals=None,
 ) -> DailyLossStatus:
     """Avalia a regra do dia com os percentuais de Settings e a carteira atual.
 
     ``settings`` pode ser omitido (lê do banco). O patrimônio é o
     ``total_equity`` da carteira carregada (disponível + investido +
-    não realizado).
+    não realizado). ``wallet`` / ``trades`` / ``positions`` /
+    ``entry_fee_totals`` (opcionais) recebem dados já lidos pelo chamador,
+    para não reler o banco; sem eles, lê do banco como antes.
     """
     if settings is None:
         settings = database.load_settings()
-    wallet = database.load_wallet()
+    if wallet is None:
+        wallet = database.load_wallet()
     total_equity = float(wallet.total_equity)
     if total_equity <= 0:
         total_equity = (
@@ -197,7 +220,13 @@ def daily_loss_status(
             + float(wallet.invested_capital)
             + float(wallet.unrealized_pnl)
         )
-    realized_today = realized_pnl_today_utc(database, day=day)
+    realized_today = realized_pnl_today_utc(
+        database,
+        day=day,
+        trades=trades,
+        positions=positions,
+        entry_fee_totals=entry_fee_totals,
+    )
     limit = daily_loss_limit(
         total_equity,
         realized_today,

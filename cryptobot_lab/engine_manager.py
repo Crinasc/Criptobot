@@ -29,7 +29,7 @@ def _needs_engine(database: Database) -> bool:
         for strategy in database.load_strategies()
     ):
         return True
-    return any(position.status == "open" for position in database.get_all_positions())
+    return bool(database.get_open_positions())
 
 
 def ensure_engine_running(database: Database) -> Optional[BackgroundEngine]:

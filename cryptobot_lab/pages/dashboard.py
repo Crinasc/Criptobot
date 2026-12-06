@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
+from cryptobot_lab.daily_loss import daily_loss_status
 from cryptobot_lab.database import Database, Settings
 from cryptobot_lab.engine import remaining_entry_cost
 from cryptobot_lab.auto_sync import cache_age_seconds, preferred_snapshot, validated_accounts
@@ -17,6 +18,7 @@ from cryptobot_lab.theme import (
     transactions_card,
 )
 from cryptobot_lab.transaction_view import (
+    DashboardCache,
     load_transaction_rows,
     realized_pnl_series,
     realized_pnl_today,
@@ -150,6 +152,10 @@ def dashboard(
 
     @st.fragment(run_every=15)
     def _dashboard_body() -> None:
+        # Cache deste refresh (15 s): as leituras do banco feitas aqui são
+        # reutilizadas pelas funções abaixo; no próximo refresh tudo é
+        # lido de novo, então a tela nunca mostra dado velho.
+        cache = DashboardCache(database)
         settings_now = database.load_settings()
         if settings_now.binance_environment == "demo":
             connected = bool(
@@ -163,14 +169,10 @@ def dashboard(
         wallet = database.load_wallet()
         strategies_list = database.load_strategies()
         active_strategies = [item for item in strategies_list if item.enabled]
-        trades = database.get_all_trades(limit=2000)
+        has_trades = database.count_trades() > 0
         snapshot = preferred_snapshot(settings_now, database=database)
         has_account = bool(validated_accounts(settings_now))
-        open_positions = [
-            position
-            for position in database.get_all_positions()
-            if position.status == "open"
-        ]
+        open_positions = database.get_open_positions()
         position_prices = _prices_for_positions(database)
         position_value = sum(
             float(position.quantity)
@@ -182,7 +184,7 @@ def dashboard(
             for position in open_positions
         )
 
-        if not snapshot and not connected and not active_strategies and not trades:
+        if not snapshot and not connected and not active_strategies and not has_trades:
             empty_state(
                 "🔌",
                 "Conta ainda não conectada",
@@ -216,11 +218,11 @@ def dashboard(
                 if wallet.initial_capital > 0
                 else 0.0
             )
-            today_profit = realized_pnl_today(database)
+            today_profit = realized_pnl_today(database, cache=cache)
             today_profit_pct = (
                 (today_profit / total_balance * 100) if total_balance > 0 else 0.0
             )
-            series = realized_pnl_series(database)
+            series = realized_pnl_series(database, cache=cache)
         else:
             if has_account:
                 st.warning(
@@ -243,11 +245,11 @@ def dashboard(
                 else 0.0
             )
 
-            today_profit = realized_pnl_today(database)
+            today_profit = realized_pnl_today(database, cache=cache)
             today_profit_pct = (
                 (today_profit / total_balance * 100) if total_balance > 0 else 0.0
             )
-            series = realized_pnl_series(database)
+            series = realized_pnl_series(database, cache=cache)
 
         metrics_row(
             [
@@ -282,6 +284,39 @@ def dashboard(
             ]
         )
 
+        # Regra de perda do dia (só exibição — a regra em si não muda):
+        # limite do dia, quanto já foi perdido e quanto falta, no dia UTC.
+        # Usa os dados já lidos neste refresh; não relê o banco.
+        daily = daily_loss_status(
+            database,
+            settings_now,
+            wallet=wallet,
+            trades=cache.trades(10000),
+            positions=cache.positions(),
+            entry_fee_totals=cache.entry_fee_totals(),
+        )
+        utc_today = datetime.now(timezone.utc)
+        remaining = max(0.0, daily.limit - daily.loss_today)
+        with st.container(border=True):
+            st.markdown("**Limite de perda do dia**")
+            col_limit, col_loss, col_left, col_day = st.columns(4)
+            col_limit.metric("Limite do dia", f"{_brl(daily.limit)} USDT")
+            col_loss.metric("Perda hoje", f"{_brl(daily.loss_today)} USDT")
+            col_left.metric("Ainda pode perder", f"{_brl(remaining)} USDT")
+            col_day.metric(
+                "Dia (UTC)", utc_today.strftime("%d/%m/%Y"),
+            )
+            if daily.hit:
+                st.warning(
+                    "Limite do dia atingido: sem novas entradas até o fim do dia "
+                    "(UTC). Posições abertas continuam protegidas pelo stop."
+                )
+            else:
+                st.caption(
+                    "Se a perda do dia chegar ao limite, o robô para de abrir "
+                    "novas operações até o fim do dia (UTC)."
+                )
+
         if open_positions:
             _render_open_positions(open_positions, position_prices, database)
 
@@ -310,7 +345,7 @@ def dashboard(
         now = datetime.now()
         today_label = f"{now.day:02d} {MONTHS_PT[now.month]}"
         transactions_card(
-            load_transaction_rows(database, limit=6),
+            load_transaction_rows(database, limit=6, cache=cache),
             date_label=f"Hoje, {today_label}",
             theme=theme,
             page=page,

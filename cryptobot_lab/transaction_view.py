@@ -61,11 +61,13 @@ def _trade_realized_pnl(
     return gross - exit_cost - entry_fee_share
 
 
-def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, float]]:
-    """Taxa e quantidade de entrada acumuladas por posição."""
+def _entry_fee_totals_from_trades(
+    trades,
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Taxa e quantidade de entrada acumuladas por posição, de trades já lidos."""
     fees: dict[int, float] = {}
     quantities: dict[int, float] = {}
-    for trade in database.get_all_trades(limit=10000):
+    for trade in trades:
         if not trade.is_entry or trade.position_id <= 0:
             continue
         fees[trade.position_id] = fees.get(trade.position_id, 0.0) + float(
@@ -77,15 +79,64 @@ def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, f
     return fees, quantities
 
 
+def _entry_fee_totals(database: Database) -> tuple[dict[int, float], dict[int, float]]:
+    """Taxa e quantidade de entrada acumuladas por posição."""
+    return _entry_fee_totals_from_trades(database.get_all_trades(limit=10000))
+
+
+class DashboardCache:
+    """Leituras do banco reutilizadas dentro de UM refresh do dashboard.
+
+    O cache vive só durante um refresh (15 s): no refresh seguinte tudo é
+    lido de novo, então a tela nunca mostra dado velho de um refresh
+    anterior depois que algo mudou. Sem ele, cada refresh lia os mesmos
+    10.000 trades 3 vezes (uma por função) e todas as posições 4 vezes.
+    """
+
+    def __init__(self, database: Database):
+        self._database = database
+        self._positions = None
+        self._trades = None
+        self._entry_fees = None
+
+    def positions(self):
+        """Todas as posições (abertas e fechadas), lidas uma só vez."""
+        if self._positions is None:
+            self._positions = self._database.get_all_positions()
+        return self._positions
+
+    def trades(self, limit: int = 500):
+        """Trades mais recentes, até ``limit`` (lidos uma só vez, até 10.000)."""
+        if self._trades is None:
+            self._trades = self._database.get_all_trades(limit=10000)
+        return self._trades[:limit]
+
+    def entry_fee_totals(self) -> tuple[dict[int, float], dict[int, float]]:
+        """Taxa e quantidade de entrada por posição, calculadas uma só vez."""
+        if self._entry_fees is None:
+            self._entry_fees = _entry_fee_totals_from_trades(self.trades(10000))
+        return self._entry_fees
+
+
 def load_transaction_rows(
     database: Database,
     limit: int = 500,
     pnl_map: dict[str, float] | None = None,
+    cache: "DashboardCache | None" = None,
 ) -> list[dict]:
-    """Converte os trades reais do banco em linhas da tabela de transações."""
-    positions = {position.id: position for position in database.get_all_positions()}
-    trades = database.get_all_trades(limit=limit)
-    entry_fees, entry_quantities = _entry_fee_totals(database)
+    """Converte os trades reais do banco em linhas da tabela de transações.
+
+    ``cache`` (opcional) reutiliza as leituras do refresh atual do
+    dashboard; sem ele, cada chamada lê o banco do zero, como antes.
+    """
+    positions = {
+        position.id: position
+        for position in (cache.positions() if cache is not None else database.get_all_positions())
+    }
+    trades = cache.trades(limit) if cache is not None else database.get_all_trades(limit=limit)
+    entry_fees, entry_quantities = (
+        cache.entry_fee_totals() if cache is not None else _entry_fee_totals(database)
+    )
 
     upnl_map: dict[str, float] = {}
     all_prices: dict[str, float] = {}
@@ -218,13 +269,22 @@ def load_transaction_rows(
     return rows
 
 
-def realized_pnl_today(database: Database, limit: int = 500) -> float:
+def realized_pnl_today(
+    database: Database, limit: int = 500, cache: "DashboardCache | None" = None
+) -> float:
     """P&L realizado hoje (trades de fechamento no dia local)."""
     today = datetime.now().astimezone().date()
-    positions = {position.id: position for position in database.get_all_positions()}
-    entry_fees, entry_quantities = _entry_fee_totals(database)
+    positions = {
+        position.id: position
+        for position in (cache.positions() if cache is not None else database.get_all_positions())
+    }
+    entry_fees, entry_quantities = (
+        cache.entry_fee_totals() if cache is not None else _entry_fee_totals(database)
+    )
     total = 0.0
-    for trade in database.get_all_trades(limit=limit):
+    for trade in (
+        cache.trades(limit) if cache is not None else database.get_all_trades(limit=limit)
+    ):
         if trade.is_entry or trade.position_id <= 0:
             # Entradas e ordens importadas da Binance (sem posição local).
             continue
@@ -239,12 +299,19 @@ def realized_pnl_today(database: Database, limit: int = 500) -> float:
     return round(total, 4)
 
 
-def realized_pnl_series(database: Database, limit: int = 500) -> list[dict]:
+def realized_pnl_series(
+    database: Database, limit: int = 500, cache: "DashboardCache | None" = None
+) -> list[dict]:
     """Série temporal do P&L realizado acumulado (trades de fechamento)."""
-    positions = {position.id: position for position in database.get_all_positions()}
-    entry_fees, entry_quantities = _entry_fee_totals(database)
+    positions = {
+        position.id: position
+        for position in (cache.positions() if cache is not None else database.get_all_positions())
+    }
+    entry_fees, entry_quantities = (
+        cache.entry_fee_totals() if cache is not None else _entry_fee_totals(database)
+    )
     trades = sorted(
-        database.get_all_trades(limit=limit),
+        cache.trades(limit) if cache is not None else database.get_all_trades(limit=limit),
         key=lambda trade: parse_time(trade.executed_at),
     )
 
