@@ -537,6 +537,9 @@ class BackgroundEngine:
                         f"[{strategy.strategy_id}] Sinal inicial: {signal.type.value} "
                         f"@ {signal.price} - {signal.reason}"
                     )
+                    # A avaliação inicial também pode decidir uma entrada:
+                    # ela é executada pelo motor, como no loop principal.
+                    self._execute_signal(strategy, signal)
             except Exception as e:
                 self.logger.exception(
                     f"Erro ao avaliar o último candle para {strategy.strategy_id}: {e}"
@@ -975,10 +978,45 @@ class BackgroundEngine:
                             f"[{strategy_id}] Sinal: {signal.type.value} "
                             f"@ {signal.price} - {signal.reason}"
                         )
+                    # Lote 8: a estratégia só decide; quem executa é o motor.
+                    self._execute_signal(strategy, signal)
                 except Exception as e:
                     self.logger.exception(
                         f"Erro ao processar candle na estratégia {strategy_id}: {e}"
                     )
+
+    def _execute_signal(self, strategy, signal) -> None:
+        """Executa a decisão da estratégia (Lote 8).
+
+        A estratégia só decide; o motor orquestra: o porteiro autoriza
+        ou trava a entrada e o executor envia e confere. Sinais
+        NONE/UPDATE_STOP não executam nada. Quando a entrada é
+        confirmada, a estratégia é avisada (``confirm_entry``) para
+        voltar a saber que tem posição aberta.
+        """
+        if signal.type not in (SignalType.BUY, SignalType.SELL, SignalType.CLOSE):
+            return
+        try:
+            result = self.engine.execute_decision(
+                strategy.strategy_id, strategy.symbol, signal
+            )
+        except Exception as exc:
+            self.logger.exception(
+                f"[{strategy.strategy_id}] Falha ao executar decisão "
+                f"{signal.type.value}: {exc}"
+            )
+            return
+        if result.success:
+            if result.position is not None:
+                strategy.confirm_entry(result.position)
+            self.logger.info(
+                f"[{strategy.strategy_id}] Decisão executada: "
+                f"{signal.type.value} @ {signal.price} - {result.message}"
+            )
+        else:
+            self.logger.warning(
+                f"[{strategy.strategy_id}] Decisão não executada: {result.message}"
+            )
 
     def _update_trailing_stops(self):
         """Atualiza trailing stops em tempo real para posições abertas."""

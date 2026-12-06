@@ -121,6 +121,17 @@ class StrategyBase(ABC):
         self._stop_out_side = side
         self._stop_out_ts = timestamp or int(time.time() * 1000)
 
+    def confirm_entry(self, position: Position) -> None:
+        """Registra que a decisão de entrada foi executada pelo motor.
+
+        O motor (``BackgroundEngine``) chama este método quando o
+        executor confirma a entrada (Lote 8): a estratégia volta a saber
+        que tem posição aberta e limpa o registro de stop anterior, como
+        fazia quando executava a ordem ela mesma.
+        """
+        self.position = position
+        self._stop_out_side = ""
+
     # ---------- risco ----------
     def _trading_equity(self) -> float:
         wallet = self.db.load_wallet()
@@ -278,13 +289,15 @@ class EmaFlowStrategy(StrategyBase):
             qty = self._sized_quantity(candle.close, stop)
             if qty <= 0:
                 return Signal(SignalType.NONE, candle.close, reason="tamanho zero")
-            res = self.engine.execute_buy(
-                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
+            # Lote 8: a estratégia só DECIDE. Quem executa é o motor
+            # (porteiro autoriza, executor envia); nada é enviado daqui.
+            return Signal(
+                SignalType.BUY,
+                candle.close,
+                qty,
+                stop,
+                "EMA rápida acima da lenta com volume acima da média",
             )
-            if res.success:
-                self.position = res.position
-                return Signal(SignalType.BUY, candle.close, qty, stop, res.message)
-            return Signal(SignalType.NONE, candle.close, reason=res.message)
 
         return Signal(SignalType.NONE, candle.close)
 
@@ -356,13 +369,15 @@ class SupertrendSarStrategy(StrategyBase):
             qty = self._sized_quantity(candle.close, stop)
             if qty <= 0:
                 return Signal(SignalType.NONE, candle.close, reason="tamanho zero")
-            res = self.engine.execute_buy(
-                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
+            # Lote 8: a estratégia só DECIDE. Quem executa é o motor
+            # (porteiro autoriza, executor envia); nada é enviado daqui.
+            return Signal(
+                SignalType.BUY,
+                candle.close,
+                qty,
+                stop,
+                "SuperTrend de alta com MACD positivo",
             )
-            if res.success:
-                self.position = res.position
-                return Signal(SignalType.BUY, candle.close, qty, stop, res.message)
-            return Signal(SignalType.NONE, candle.close, reason=res.message)
 
         return Signal(SignalType.NONE, candle.close)
 
@@ -432,13 +447,15 @@ class DonchianTurtleStrategy(StrategyBase):
             qty = self._sized_quantity(candle.close, stop)
             if qty <= 0:
                 return Signal(SignalType.NONE, candle.close, reason="tamanho zero")
-            res = self.engine.execute_buy(
-                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
+            # Lote 8: a estratégia só DECIDE. Quem executa é o motor
+            # (porteiro autoriza, executor envia); nada é enviado daqui.
+            return Signal(
+                SignalType.BUY,
+                candle.close,
+                qty,
+                stop,
+                "rompimento do canal Donchian",
             )
-            if res.success:
-                self.position = res.position
-                return Signal(SignalType.BUY, candle.close, qty, stop, res.message)
-            return Signal(SignalType.NONE, candle.close, reason=res.message)
 
         return Signal(SignalType.NONE, candle.close)
 
@@ -613,21 +630,11 @@ class TrendTrailStrategy(StrategyBase):
         qty = self._sized_quantity(candle.close, stop, side=side)
         if qty <= 0:
             return Signal(SignalType.NONE, candle.close, reason="tamanho zero")
-        if side == "long":
-            result = self.engine.execute_buy(
-                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
-            )
-            signal_type = SignalType.BUY
-        else:
-            result = self.engine.execute_sell(
-                self.strategy_id, self.symbol, candle.close, qty, stop_price=stop
-            )
-            signal_type = SignalType.SELL
-        if result.success:
-            self.position = result.position
-            self._stop_out_side = ""
-            return Signal(signal_type, candle.close, qty, stop, reason)
-        return Signal(SignalType.NONE, candle.close, reason=result.message)
+        # Lote 8: a estratégia só DECIDE (compra/venda com quantidade e
+        # stop). Quem executa é o motor: o porteiro autoriza ou trava e o
+        # executor envia e confere. Nada é enviado daqui.
+        signal_type = SignalType.BUY if side == "long" else SignalType.SELL
+        return Signal(signal_type, candle.close, qty, stop, reason)
 
     def on_candle_closed(self, candle: Candle) -> Signal:
         # A direção do 15m expira antes de qualquer decisão de entrada.

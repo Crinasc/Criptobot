@@ -519,6 +519,13 @@ class StrategyTests(unittest.TestCase):
         )
 
         self.assertEqual(signal.type, SignalType.BUY)
+        # Lote 8: a estratégia só decide — sozinha, não abre posição;
+        # quem executa é o motor (execute_decision).
+        self.assertIsNone(self.db.get_open_position("donchian_turtle"))
+        result = self.engine.execute_decision(
+            "donchian_turtle", "BTCUSDT", signal
+        )
+        self.assertTrue(result.success)
         self.assertIsNotNone(self.db.get_open_position("donchian_turtle"))
 
     def test_position_stays_open_without_stop_hit(self):

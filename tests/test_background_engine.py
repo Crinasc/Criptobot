@@ -227,7 +227,8 @@ class BackgroundEngineSyncTests(unittest.TestCase):
 
         for i in range(120):
             close = 50000 + i * 40
-            strategy.on_candle_closed(
+            # Lote 8: a estratégia só decide; o motor executa a decisão.
+            signal = strategy.on_candle_closed(
                 Candle(
                     timestamp=2_000_000_000_000 + i * 300_000,
                     open=close - 5,
@@ -237,12 +238,13 @@ class BackgroundEngineSyncTests(unittest.TestCase):
                     volume=100.0 + i * 5,
                 )
             )
+            self.engine.engine.execute_decision("ema_flow", "BTCUSDT", signal)
 
         self.assertIsNone(self.db.get_open_position("ema_flow"))
 
         strategy.entries_enabled = True
         close = 50000 + 120 * 40
-        strategy.on_candle_closed(
+        signal = strategy.on_candle_closed(
             Candle(
                 timestamp=2_000_000_000_000 + 120 * 300_000,
                 open=close - 5,
@@ -252,6 +254,7 @@ class BackgroundEngineSyncTests(unittest.TestCase):
                 volume=1000.0,
             )
         )
+        self.engine.engine.execute_decision("ema_flow", "BTCUSDT", signal)
         self.assertIsNotNone(self.db.get_open_position("ema_flow"))
 
 

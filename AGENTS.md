@@ -2,11 +2,12 @@
 
 App local Streamlit + motor de trading. Código e respostas ao usuário em português. Não há linter, typecheck nem pytest configurados: a suíte é `unittest`.
 
-## Estado atual (pós-PRs #1 a #8, main `6cfd1f4f`)
+## Estado atual (pós-PRs #1 a #10, main `3e7449a5` + Lote 8 em PR)
 
 - O projeto é **só Futures (USD-M)**: todo o código Spot foi removido (PR #2). Não existe mais produto Spot, tela Spot nem cliente Spot.
 - Os 5 achados críticos da auditoria foram corrigidos (PR #3): expiração da direção do 15m após 30 min (2 candles) sem candle novo (NF5); trava contra dois motores na mesma base (`engine.lock`) + índice único de posição aberta (B4.5/C10); stop com `clientAlgoId` único e reconciliação de stops órfãos (N1/S2.3); retry com espera para erros 429/-1003/timeout da Binance, até 3 tentativas (B4.1/I10); posição importada sem stop bloqueia novas entradas no símbolo, sem criar stop automático (S2.6).
-- Limpeza concluída em lotes (PRs #4 a #8): docs corrigidos e `kilo.json` removido (PR #4); código morto apagado (PR #5); chaves Testnet Spot mortas removidas (PR #6); duplicados unificados (PR #7); desempenho do dashboard e do motor (PR #8). Suíte: **237 testes passando**.
+- Limpeza concluída em lotes (PRs #4 a #10): docs corrigidos e `kilo.json` removido (PR #4); código morto apagado (PR #5); chaves Testnet Spot mortas removidas (PR #6); duplicados unificados (PR #7); desempenho do dashboard e do motor (PR #8); pastas reorganizadas (PR #9); FIFO long/short reescrito (PR #10). Suíte: **247 testes passando**.
+- Lote 8 (separar decidir de executar + porteiro único de risco, PR para revisão, sem merge): estratégia só decide, `RiskGate` (`core/risk.py`) autoriza ou trava a entrada, `OrderExecutor` (`core/execution.py`) envia a ordem, confere o fill e registra o que executou; o motor (`core/engine.py`) orquestra. Nenhum parâmetro, sinal ou regra mudou. Suíte: **263 testes passando** (247 + 16 novos).
 - Limite de perda do dia (`cryptobot_lab/core/daily_loss.py`): limite = maior entre 2% do patrimônio total e 50% do lucro já feito no dia (UTC); quando bate, sem novas entradas no dia, posições abertas seguem protegidas pelo stop.
 
 ## Árvore de pastas (Lote 6)
@@ -19,7 +20,7 @@ cryptobot_lab/
 ├── paths.py           # diretório de dados (CRYPTOBOT_DATA_DIR)
 ├── logging_setup.py   # configuração de logs
 ├── app_restart.py     # reinício da aplicação
-├── core/              # o robô em si: engine, daily_loss, strategy, indicators, background_engine
+├── core/              # o robô em si: engine (orquestra), execution (executor), risk (porteiro), daily_loss, strategy, indicators, background_engine
 ├── exchange/          # fala com a Binance: futures_client, history_sync, auto_sync
 ├── data/              # guarda no banco: database, account_analytics, transaction_view
 ├── simulation/        # dinheiro de mentira: cost_calculator (a carteira simulada ainda vive dentro de core/engine.py — extrair é trabalho de outro lote)
@@ -61,6 +62,9 @@ Use o interpretador do venv, não o `python` global:
 ## Motor
 
 `app.py` chama `ensure_engine_running` a cada rerun do Streamlit. A instância vive no processo (`engine_manager`), não em cada rerun. `bot_enabled=0` bloqueia novas entradas; posição aberta continua com stop/trailing. `execution_mode=demo` envia ordem MARKET real para a Demo Futures. Não ligue o motor em teste contra a base real com estratégia ativa.
+
+- Quem faz o quê (Lote 8): a estratégia só DECIDE (devolve um sinal de compra/venda/segurar, com quantidade e stop); o motor executa a decisão (`execute_decision`): a entrada passa pelo porteiro único de risco (`RiskGate`, em `core/risk.py`) e vai ao executor (`OrderExecutor`, em `core/execution.py`), que envia a ordem, confere o fill e registra o que executou de verdade. Fechamentos (stop/trailing/manual) nunca passam pelo porteiro.
+- O porteiro tem 3 estados: `normal` (entradas liberadas), `so_reduzir` (regra diária bateu ou há posição sem stop no símbolo: sem novas entradas, fechar/reduzir liberado) e `parado` (travado manualmente com `halt()`, até `resume()`; a regra diária sozinha nunca produz `parado`). A regra diária é a mesma de sempre (`core/daily_loss.py`): limite = maior entre 2% do patrimônio e 50% do lucro do dia (UTC); se a checagem falhar, o porteiro não bloqueia (fail-open com log).
 
 - Toda entrada exige `stop_price > 0`. No Futures há short real: `execute_sell` abre venda com stop acima e `execute_buy` fecha com `reduce_only`.
 - O stop é local: o motor checa o preço a cada 10s e também o `low/high` de cada candle fechado. As estratégias não fecham posição sozinhas.
