@@ -192,7 +192,19 @@ def load_transaction_rows(
             current_or_exit = trade.price
             key = trade.exchange_order_id or f"id:{trade.id}"
             if trade.side == "sell":
-                pnl = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                # Venda importada: pode ter fechado um long (realizado) ou
+                # aberto um short (não realizado) — ou um pouco dos dois.
+                realized_part = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                unrealized_part = float(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
+                has_realized = key in pnl_map or f"id:{trade.id}" in pnl_map
+                has_unrealized = key in upnl_map or f"id:{trade.id}" in upnl_map
+                if has_realized or has_unrealized:
+                    pnl = realized_part + unrealized_part
+                    if has_unrealized:
+                        current_or_exit = float(all_prices.get(str(trade.symbol).upper(), trade.price) or trade.price)
+                else:
+                    pnl = 0.0
+                    pnl_known = False
             else:
                 realized_part = float(pnl_map.get(key, pnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)
                 unrealized_part = float(upnl_map.get(key, upnl_map.get(f"id:{trade.id}", 0.0)) or 0.0)

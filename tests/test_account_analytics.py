@@ -6,8 +6,10 @@ from datetime import datetime, timezone
 from cryptobot_lab.data.account_analytics import (
     holdings_from_snapshot,
     prices_from_snapshot,
+    realized_pnl_map,
     realized_series,
     summarize,
+    unrealized_pnl_map,
 )
 from cryptobot_lab.data.database import Trade
 
@@ -134,6 +136,118 @@ class AccountAnalyticsTests(unittest.TestCase):
 
         self.assertAlmostEqual(demo[-1]["value"], 20.0)
         self.assertEqual(testnet, [])
+
+    def test_short_profit_is_realized(self):
+        # Caso da revisão: vende 1 @160 (abre short), compra 1 @100
+        # (fecha short) -> lucro real +60. Antes da correção dava 0.
+        trades = [
+            _trade("sell", 1.0, 160.0, executed_at="2026-12-03T10:00:00+00:00", order_id="1"),
+            _trade("buy", 1.0, 100.0, executed_at="2026-12-03T11:00:00+00:00", order_id="2"),
+        ]
+        result = summarize(trades)
+
+        self.assertAlmostEqual(result["realized_total"], 60.0)
+        self.assertAlmostEqual(result["unrealized_total"], 0.0)
+
+    def test_short_loss_is_realized(self):
+        trades = [
+            _trade("sell", 1.0, 100.0, order_id="1"),
+            _trade("buy", 1.0, 130.0, order_id="2"),
+        ]
+        result = summarize(trades)
+
+        self.assertAlmostEqual(result["realized_total"], -30.0)
+
+    def test_short_partial_close_keeps_open_short(self):
+        trades = [
+            _trade("sell", 2.0, 160.0, order_id="1"),
+            _trade("buy", 1.0, 100.0, order_id="2"),
+        ]
+        result = summarize(trades, prices={"BTCUSDT": 120.0})
+
+        # Fecha metade do short -> +60 realizado; sobra 1 short, a 120 -> +40 aberto.
+        self.assertAlmostEqual(result["realized_total"], 60.0)
+        self.assertAlmostEqual(result["unrealized_total"], 40.0)
+        self.assertAlmostEqual(result["total"], 100.0)
+
+    def test_short_open_unrealized_follows_price(self):
+        trades = [_trade("sell", 1.0, 160.0, order_id="1")]
+
+        profit = summarize(trades, prices={"BTCUSDT": 100.0})
+        self.assertAlmostEqual(profit["unrealized_total"], 60.0)
+
+        loss = summarize(trades, prices={"BTCUSDT": 200.0})
+        self.assertAlmostEqual(loss["unrealized_total"], -40.0)
+
+    def test_short_subtracts_fees(self):
+        trades = [
+            _trade("sell", 1.0, 160.0, fee=2.0, order_id="1"),
+            _trade("buy", 1.0, 100.0, fee=4.0, order_id="2"),
+        ]
+        result = summarize(trades)
+
+        # Bruto +60, taxas 2 + 4 -> +54.
+        self.assertAlmostEqual(result["realized_total"], 54.0)
+
+    def test_short_then_long_reversal(self):
+        trades = [
+            _trade("sell", 1.0, 160.0, executed_at="2026-12-03T10:00:00+00:00", order_id="1"),
+            _trade("buy", 1.0, 100.0, executed_at="2026-12-03T11:00:00+00:00", order_id="2"),
+            _trade("buy", 1.0, 100.0, executed_at="2026-12-03T12:00:00+00:00", order_id="3"),
+            _trade("sell", 1.0, 150.0, executed_at="2026-12-03T13:00:00+00:00", order_id="4"),
+        ]
+        result = summarize(trades)
+
+        # Short +60 e long +50 -> +110.
+        self.assertAlmostEqual(result["realized_total"], 110.0)
+
+    def test_long_imported_with_futures_snapshot_keeps_unrealized(self):
+        # Caso da revisão: compra 1 @100, preço atual 180, snapshot Futures
+        # só com USDT. Lucro aberto real +80. Antes da correção dava 0,0,
+        # porque o saldo era lido como "0 BTC em carteira".
+        trades = [_trade("buy", 1.0, 100.0, order_id="1")]
+        result = summarize(
+            trades, prices={"BTCUSDT": 180.0}, holdings={"USDT": 10000.0}
+        )
+
+        self.assertAlmostEqual(result["realized_total"], 0.0)
+        self.assertAlmostEqual(result["unrealized_total"], 80.0)
+
+    def test_short_open_with_futures_snapshot_keeps_unrealized(self):
+        trades = [_trade("sell", 1.0, 160.0, order_id="1")]
+        result = summarize(
+            trades, prices={"BTCUSDT": 100.0}, holdings={"USDT": 10000.0}
+        )
+
+        self.assertAlmostEqual(result["unrealized_total"], 60.0)
+
+    def test_realized_series_accumulates_short_close(self):
+        trades = [
+            _trade("sell", 1.0, 160.0, order_id="1"),
+            _trade("buy", 1.0, 100.0, order_id="2"),
+        ]
+        series = realized_series(trades)
+
+        self.assertEqual(len(series), 2)
+        self.assertEqual(series[0]["value"], 0.0)
+        self.assertAlmostEqual(series[1]["value"], 60.0)
+
+    def test_pnl_maps_attribute_short_open_and_close(self):
+        trades = [
+            _trade("sell", 1.0, 160.0, order_id="1"),
+            _trade("buy", 1.0, 100.0, order_id="2"),
+        ]
+        realized = realized_pnl_map(trades)
+        # A venda que abriu o short e a compra que o fechou levam o +60.
+        self.assertAlmostEqual(realized["demo:1"], 60.0)
+        self.assertAlmostEqual(realized["demo:2"], 60.0)
+
+        open_short = [_trade("sell", 1.0, 160.0, order_id="1")]
+        unrealized = unrealized_pnl_map(
+            open_short, prices={"BTCUSDT": 100.0}
+        )
+        # O P&L aberto do short pertence à venda que o abriu.
+        self.assertAlmostEqual(unrealized["demo:1"], 60.0)
 
     def test_holdings_do_not_match_a_sell_against_coins_already_gone(self):
         trades = [
